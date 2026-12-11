@@ -82,8 +82,8 @@ function scoreCte(): string {
     LEFT JOIN vids vd ON vd.uid = u.discord_id
     LEFT JOIN shows sh ON sh.uid = u.discord_id
     LEFT JOIN adj a ON a.uid = u.discord_id
-    WHERE COALESCE(up.n, 0) > 0 OR COALESCE(rs.n, 0) > 0 OR COALESCE(vd.n, 0) > 0 OR COALESCE(sh.n, 0) > 0 OR COALESCE(ed.n, 0) > 0
-      OR COALESCE(a.n, 0) <> 0
+    WHERE NOT u.is_bot AND (COALESCE(up.n, 0) > 0 OR COALESCE(rs.n, 0) > 0 OR COALESCE(vd.n, 0) > 0 OR COALESCE(sh.n, 0) > 0 OR COALESCE(ed.n, 0) > 0
+      OR COALESCE(a.n, 0) <> 0)
   ), ranked AS (
     SELECT *, rank() OVER (ORDER BY score DESC)::int AS rnk, count(*) OVER ()::int AS n_ranked FROM scored
   )`;

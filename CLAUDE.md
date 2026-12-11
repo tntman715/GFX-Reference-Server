@@ -47,6 +47,11 @@ Checks before any commit: `cd server && npx tsc --noEmit -p . && npx vitest run`
   Deleting the reference / asset deletes its PSD (`removeOrphans`). The uploader picks who can download
   (public / members / roles / users / request / private). Admins can download everything and are never logged;
   the site says so on purpose (owner's decision).
+- Auto-tagging: Claude tags import candidates in a session and an admin token posts them to
+  `POST /api/admin/import/items/:id/auto`. The bot account becomes the uploader (`users.is_bot`, left out of scores),
+  and the ref gets the `auto-tagged` tag. Any human edit removes that tag, bulk renames keep it, and humans cannot add it.
+  Members' edits on bot refs go to admins as proposals, with a notice in `REPORT_CHANNEL_ID`.
+  Working files live in `tag-guide/` (git-excluded); the token is in `tag-guide/.token`, never in chat.
 - Reports go to `REPORT_CHANNEL_ID`; members can import old chat posts (`#/import`); edit proposals; personal boards.
 
 ## Hosting and deploy (only from the owner's PC — the SSH key is not in this repo)

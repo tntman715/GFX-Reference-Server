@@ -412,6 +412,55 @@ export class ImportService {
     return { item: await this.get(id), ref };
   }
 
+  /**
+   * 자동 분류로 저장: 관리자가 정한 분류 · 태그로 봇 계정이 올림 (auto-tagged 태그가 붙음).
+   * 제작자를 모르면 저장하지 않고 후보로 남김 (사람이 이어서 정리).
+   * 다른 사람이 태그를 붙이는 중인 후보는 건너뜀.
+   */
+  async autoCommit(
+    id: number,
+    input: { category?: string; tags: string[]; mapName?: string | null; creatorName?: string | null },
+    bot: UserInfo,
+    opts: { allowDuplicate?: boolean } = {},
+  ) {
+    const claimed = await this.claim(id, bot.id);
+    if (claimed.status !== 'pending') throw new UserError('대기 중인 후보만 자동으로 저장할 수 있어요.', { code: 'not_pending' });
+    const release = () =>
+      this.db.query('UPDATE import_items SET claimed_by = NULL, claimed_at = NULL WHERE id = $1 AND claimed_by = $2', [id, bot.id]);
+    try {
+      await this.update(id, {
+        ...(input.category !== undefined ? { category: input.category } : {}),
+        tags: input.tags,
+        ...(input.mapName !== undefined ? { mapName: input.mapName } : {}),
+        ...(input.creatorName !== undefined ? { creatorName: input.creatorName } : {}),
+      });
+      const { item, file } = await this.original(id);
+      if (!item.creatorName) throw new UserError('제작자를 몰라서 자동으로 저장하지 않았어요.', { code: 'creator_required' });
+      if (!item.tags.length) throw new UserError('태그를 하나 이상 골라 주세요.', { code: 'tags_required' });
+      const ref = await this.refs.create(
+        {
+          file: { buffer: file.buffer, filename: file.filename, contentType: file.contentType },
+          category: item.category,
+          mapName: item.mapName,
+          creatorName: item.creatorName,
+          tags: item.tags,
+          uploader: bot,
+          createdAt: new Date(item.postedAt),
+          autoTagged: true,
+        },
+        opts,
+      );
+      await this.db.query(
+        `UPDATE import_items SET status = 'imported', ref_id = $2, decided_by = $3, claimed_by = NULL, claimed_at = NULL, updated_at = now() WHERE id = $1`,
+        [id, ref.id, bot.id],
+      );
+      return { item: await this.get(id), ref };
+    } catch (err) {
+      await release();
+      throw err;
+    }
+  }
+
   // ── 이름 정리 ─────────────────────────────────────────────
 
   /** 후보(건너뛴 것 제외)와 이미 있는 레퍼런스에 쓰인 이름과 횟수 */
@@ -485,7 +534,7 @@ export class ImportService {
       [names],
     );
     for (const r of refRows) {
-      await this.refs.update(r.id, { mapName: target, ...(r.title === r.map_name ? { title: target } : {}) }, actor, { audit: false });
+      await this.refs.update(r.id, { mapName: target, ...(r.title === r.map_name ? { title: target } : {}) }, actor, { audit: false, keepAutoTag: true });
     }
     log.info(`맵 이름 통일: ${names.join(', ')} → ${target} (후보 ${items.length} · 레퍼런스 ${refRows.length})`);
     await auditRepo.add(this.db, {
@@ -519,7 +568,7 @@ export class ImportService {
     );
     for (const r of refRows) {
       const ref = await this.refs.require(Number(r.id));
-      await this.refs.update(ref.id, { creators: ref.creators.map((c) => (from.has(c.name) ? { ...c, name: target } : c)) }, actor, { audit: false });
+      await this.refs.update(ref.id, { creators: ref.creators.map((c) => (from.has(c.name) ? { ...c, name: target } : c)) }, actor, { audit: false, keepAutoTag: true });
     }
     log.info(`제작자 이름 통일: ${names.join(', ')} → ${target} (후보 ${itemCount} · 레퍼런스 ${refRows.length})`);
     await auditRepo.add(this.db, {

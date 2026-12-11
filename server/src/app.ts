@@ -65,6 +65,7 @@ export async function createContext(config: Config): Promise<AppContext> {
     refs,
     () => (ctx.bot?.isOnline() && ctx.bot.notifyUser ? ctx.bot.notifyUser.bind(ctx.bot) : null),
     (p) => `${config.publicBaseUrl}/${p}`,
+    () => (ctx.bot?.isOnline() && ctx.bot.postAdminNotice ? ctx.bot.postAdminNotice.bind(ctx.bot) : null),
   );
   return ctx;
 }

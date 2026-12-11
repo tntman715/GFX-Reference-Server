@@ -5,7 +5,7 @@ import type { Actor, Creator, Reference, UserInfo } from '../types.js';
 import { ForbiddenError, NotFoundError, UserError } from '../util/errors.js';
 import { logger } from '../util/log.js';
 import { auditRepo } from '../repos/audit.js';
-import { LIMITS, normalizeCreators, type ReferenceService, splitCreatorNames } from './references.js';
+import { AUTO_TAG, LIMITS, normalizeCreators, type ReferenceService, splitCreatorNames } from './references.js';
 
 const log = logger('edits');
 
@@ -51,6 +51,8 @@ export interface EditProposal {
 
 /** 디스코드 DM 알림 (봇이 꺼져 있으면 null) */
 export type Notify = (userId: string, content: string) => Promise<void>;
+/** 관리자 채널 알림 (봇이 꺼져 있거나 채널이 없으면 null) */
+export type AdminNotify = (content: string) => Promise<void>;
 
 type Row = Record<string, any>;
 
@@ -87,7 +89,11 @@ const SELECT = `
     u.username AS proposer_username, u.display_name AS proposer_display_name, u.avatar_url AS proposer_avatar
   FROM edit_proposals p
   JOIN refs r ON r.id = p.ref_id
-  LEFT JOIN users u ON u.discord_id = p.proposer_id`;
+  LEFT JOIN users u ON u.discord_id = p.proposer_id
+  LEFT JOIN users ru ON ru.discord_id = r.uploader_id`;
+
+/** 받은 제안: 내가 올린 레퍼런스 + (관리자면) 봇이 올린 레퍼런스 */
+const RECEIVED = `(r.uploader_id = $1 OR ($3::boolean AND COALESCE(ru.is_bot, false)))`;
 
 function cleanText(v: string | null | undefined, max: number): string | null {
   const s = (v ?? '').replace(/\s+/g, ' ').trim();
@@ -108,6 +114,7 @@ export class EditService {
     private readonly refs: ReferenceService,
     private readonly notify: () => Notify | null,
     private readonly siteUrl: (path: string) => string,
+    private readonly adminNotify: () => AdminNotify | null = () => null,
   ) {}
 
   /** 입력과 지금 값을 비교해 바뀌는 것만 골라냄 (검증 포함) */
@@ -154,7 +161,10 @@ export class EditService {
     }
 
     if (input.tags !== undefined) {
-      const tags = (await this.refs.resolveTags(input.tags, tagGroupOf(category))).map((t) => t.name);
+      // auto-tagged 는 사람이 새로 붙일 수 없고, 빼면 "자동 분류 확인" 으로 봄
+      const wanted = input.tags.filter((t) => normalizeTagName(t) !== AUTO_TAG);
+      const tags = (await this.refs.resolveTags(wanted, tagGroupOf(category))).map((t) => t.name);
+      if (ref.tags.includes(AUTO_TAG) && input.tags.some((t) => normalizeTagName(t) === AUTO_TAG)) tags.push(AUTO_TAG);
       const add = tags.filter((t) => !ref.tags.includes(t));
       const remove = ref.tags.filter((t) => !tags.includes(t));
       if (add.length) changes.addTags = add;
@@ -202,10 +212,13 @@ export class EditService {
     const proposal = await this.require(id);
     log.info(`#${ref.id} 수정 제안 #${id} by ${user.username}`);
     const who = user.displayName || user.username;
-    await this.send(
-      ref.uploaderId,
-      `✏️ **${who}** 님이 **#${ref.id} · ${ref.title}** 에 수정을 제안했어요.\n${describe(changes)}${note ? `\n> ${note}` : ''}\n확인하기: ${this.siteUrl('#/edits')}`,
-    );
+    const text = `✏️ **${who}** 님이 **#${ref.id} · ${ref.title}** 에 수정을 제안했어요.\n${describe(changes)}${note ? `\n> ${note}` : ''}`;
+    if (await usersRepo.isBot(this.db, ref.uploaderId)) {
+      // 봇이 자동 분류해 올린 레퍼런스: 관리자가 승인
+      await this.sendAdmins(`${text}\n🤖 자동 분류된 레퍼런스라 관리자 승인이 필요해요.\n확인하기: ${this.siteUrl('#/edits')}\n${this.siteUrl(`#/ref/${ref.id}`)}`);
+    } else {
+      await this.send(ref.uploaderId, `${text}\n확인하기: ${this.siteUrl('#/edits')}`);
+    }
     return { mode: 'proposed', proposal };
   }
 
@@ -236,12 +249,19 @@ export class EditService {
     return p;
   }
 
-  /** 내가 올린 레퍼런스에 들어온 제안 (관리자가 all 이면 모든 레퍼런스) */
-  async received(userId: string, opts: { all?: boolean; status?: ProposalStatus } = {}): Promise<EditProposal[]> {
+  /**
+   * 내가 올린 레퍼런스에 들어온 제안 (관리자가 all 이면 모든 레퍼런스).
+   * isAdmin 이면 봇이 자동 분류해 올린 레퍼런스에 온 제안도 함께 (관리자가 승인).
+   */
+  async received(userId: string, opts: { all?: boolean; status?: ProposalStatus; isAdmin?: boolean } = {}): Promise<EditProposal[]> {
     const status = opts.status ?? 'pending';
     const rows = opts.all
       ? await this.db.query<Row>(`${SELECT} WHERE p.status = $1 ORDER BY p.created_at DESC LIMIT 200`, [status])
-      : await this.db.query<Row>(`${SELECT} WHERE r.uploader_id = $1 AND p.status = $2 ORDER BY p.created_at DESC LIMIT 200`, [userId, status]);
+      : await this.db.query<Row>(`${SELECT} WHERE ${RECEIVED} AND p.status = $2 ORDER BY p.created_at DESC LIMIT 200`, [
+          userId,
+          status,
+          !!opts.isAdmin,
+        ]);
     return rows.map(mapRow);
   }
 
@@ -261,10 +281,12 @@ export class EditService {
   }
 
   /** 내가 처리해야 할 제안 수 (메뉴에 숫자로 표시) */
-  async pendingCount(userId: string): Promise<number> {
+  async pendingCount(userId: string, isAdmin = false): Promise<number> {
     const rows = await this.db.query<{ n: number }>(
-      `SELECT count(*)::int AS n FROM edit_proposals p JOIN refs r ON r.id = p.ref_id WHERE r.uploader_id = $1 AND p.status = 'pending'`,
-      [userId],
+      `SELECT count(*)::int AS n FROM edit_proposals p JOIN refs r ON r.id = p.ref_id
+       LEFT JOIN users ru ON ru.discord_id = r.uploader_id
+       WHERE ${RECEIVED} AND p.status = $2`,
+      [userId, 'pending', isAdmin],
     );
     return Number(rows[0]?.n ?? 0);
   }
@@ -331,6 +353,12 @@ export class EditService {
     if (p.status !== 'pending') throw new UserError('이미 처리된 제안이에요.', { code: 'already_decided' });
     await this.db.query(`UPDATE edit_proposals SET status = 'cancelled', decided_by = $2, decided_at = now() WHERE id = $1`, [id, userId]);
     return this.require(id);
+  }
+
+  private async sendAdmins(content: string) {
+    const notify = this.adminNotify();
+    if (!notify) return;
+    await notify(content.slice(0, 1900)).catch((err) => log.warn('관리자 채널 알림 실패', err));
   }
 
   private async send(userId: string, content: string) {

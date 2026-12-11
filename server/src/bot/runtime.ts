@@ -163,6 +163,23 @@ export class BotRuntime implements BotBridge {
     return { guildName: guild?.name ?? null, botName: this.client.user?.username ?? null };
   }
 
+  selfUser(): UserInfo | null {
+    const u = this.client.user;
+    return u ? { id: u.id, username: u.username, displayName: u.globalName ?? u.username, avatarUrl: u.displayAvatarURL() } : null;
+  }
+
+  /** 관리자 채널(REPORT_CHANNEL_ID)에 짧은 알림 (자동 분류된 레퍼런스의 수정 제안 등) */
+  async postAdminNotice(content: string): Promise<void> {
+    const channelId = this.config.discord.reportChannelId;
+    if (!channelId) {
+      log.warn('REPORT_CHANNEL_ID 가 없어 관리자 알림을 보내지 않았습니다.');
+      return;
+    }
+    const ch = await this.client.channels.fetch(channelId);
+    if (!ch?.isSendable()) throw new Error('관리자 알림 채널에 메시지를 보낼 수 없습니다.');
+    await ch.send({ content: content.slice(0, 1900), allowedMentions: { parse: [] } });
+  }
+
   /** 신고를 관리자 전용 채널(REPORT_CHANNEL_ID)에 올림 */
   async postReport(notice: ReportNotice): Promise<void> {
     const channelId = this.config.discord.reportChannelId;

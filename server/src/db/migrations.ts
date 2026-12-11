@@ -477,6 +477,15 @@ CREATE TABLE psd_downloads (
 CREATE INDEX psd_downloads_psd_idx ON psd_downloads (psd_id, at DESC);
 `,
   },
+  {
+    id: 14,
+    name: 'auto_tagged',
+    sql: `
+-- 레퍼런스 봇 같은 봇 계정: 점수 · 순위 · 티어에서 빠짐
+ALTER TABLE users ADD COLUMN is_bot BOOLEAN NOT NULL DEFAULT false;
+-- 자동 분류 표시 태그(auto-tagged)는 봇이 처음 자동 저장할 때 만들어짐 (services/references.ts AUTO_TAG)
+`,
+  },
 ];
 
 function sqlString(s: string): string {

@@ -30,6 +30,9 @@ import { hammingDistance, makeHqPreview, processImage, shrinkToFit } from './ima
 
 const log = logger('refs');
 
+/** 봇이 자동 분류해 올린 레퍼런스에 붙는 태그. 사람이 그 레퍼런스를 고치면 빠지고, 사람이 직접 붙일 수는 없음 */
+export const AUTO_TAG = 'auto-tagged';
+
 export const LIMITS = {
   title: 100,
   mapName: 100,
@@ -106,6 +109,8 @@ export interface CreateReferenceInput {
   createdAt?: Date | null;
   /** 가져온 곳 (핀터레스트 핀 주소 등, http/https 만) */
   sourceUrl?: string | null;
+  /** 봇이 자동 분류해 올림: auto-tagged 태그를 붙이고 올린 사람을 봇 계정으로 표시 */
+  autoTagged?: boolean;
 }
 
 /** 출처 주소: http(s) 주소만, 비우면 null */
@@ -232,7 +237,10 @@ export class ReferenceService {
       { name: clean(input.uploader.displayName ?? input.uploader.username, LIMITS.creatorName)!, id: input.creatorId ?? null },
     ];
     const title = clean(input.title, LIMITS.title) ?? mapName ?? titleFromFilename(file.filename);
-    const tags = await this.resolveTags(input.tags ?? [], tagGroupOf(input.category));
+    // auto-tagged 는 봇만 붙임 (사람이 넣으면 조용히 뺌)
+    const tagInput = (input.tags ?? []).filter((t) => normalizeTagName(t) !== AUTO_TAG);
+    if (input.autoTagged) await tagsRepo.ensure(this.db, tagGroupOf(input.category), AUTO_TAG, 'AI가 자동으로 분류한 레퍼런스 (누군가 고치면 사라짐)');
+    const tags = await this.resolveTags(input.autoTagged ? [...tagInput, AUTO_TAG] : tagInput, tagGroupOf(input.category));
 
     const img = await processImage(file.buffer, {
       previewMaxSize: this.config.upload.previewMaxSize,
@@ -272,6 +280,7 @@ export class ReferenceService {
     try {
       id = await this.db.tx(async (q) => {
         await usersRepo.upsert(q, input.uploader);
+        if (input.autoTagged) await usersRepo.markBot(q, input.uploader.id);
         const newId = await refsRepo.insert(q, {
           category: input.category,
           title,
@@ -404,8 +413,16 @@ export class ReferenceService {
 
   // ── 수정 / 삭제 ─────────────────────────────────────────
 
-  /** opts.audit: false 면 감사 로그를 남기지 않음 (한꺼번에 바꾸는 쪽에서 따로 한 줄만 남길 때) */
-  async update(id: number, input: UpdateReferenceInput, actor: Actor, opts: { audit?: boolean } = {}): Promise<Reference> {
+  /**
+   * opts.audit: false 면 감사 로그를 남기지 않음 (한꺼번에 바꾸는 쪽에서 따로 한 줄만 남길 때)
+   * 사람이 고치면 auto-tagged 태그가 빠짐 (사람이 확인한 것으로 봄). 이름 통일처럼 한꺼번에 바꿀 때는 opts.keepAutoTag
+   */
+  async update(
+    id: number,
+    input: UpdateReferenceInput,
+    actor: Actor,
+    opts: { audit?: boolean; keepAutoTag?: boolean } = {},
+  ): Promise<Reference> {
     const ref = await this.require(id);
     if (!this.canEdit(ref, actor)) throw new ForbiddenError('올린 사람이나 관리자만 수정할 수 있습니다.');
 
@@ -436,6 +453,14 @@ export class ReferenceService {
       for (const t of input.addTags ?? []) base.add(normalizeTagName(t));
       for (const t of input.removeTags ?? []) base.delete(normalizeTagName(t));
       tagNames = [...base];
+    }
+    // auto-tagged 는 사람이 손으로 붙이거나 남길 수 없음: 고치면 빠짐
+    const hadAuto = ref.tags.includes(AUTO_TAG);
+    if (tagNames) {
+      tagNames = tagNames.filter((t) => normalizeTagName(t) !== AUTO_TAG);
+      if (hadAuto && opts.keepAutoTag) tagNames.push(AUTO_TAG);
+    } else if (hadAuto && !opts.keepAutoTag) {
+      tagNames = ref.tags.filter((t) => t !== AUTO_TAG);
     }
     // 지메 ↔ 비지메로 옮기면 태그군이 바뀌므로 새 태그군에 있는 태그만 남김
     const group = tagGroupOf(category);

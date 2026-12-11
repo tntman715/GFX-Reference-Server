@@ -43,6 +43,10 @@ export interface BotBridge {
   memberInfo?(userId: string): Promise<UserInfo | null>;
   /** PSD 받기 신청을 올린 사람에게 DM (승인 / 거절 버튼) */
   psdAccessRequest?(psd: Psd, requester: UserInfo, note: string | null, siteUrl: string): Promise<void>;
+  /** 봇 자신의 계정 (자동 분류해 올린 레퍼런스의 올린 사람) */
+  selfUser?(): UserInfo | null;
+  /** 관리자 채널(REPORT_CHANNEL_ID)에 짧은 알림 */
+  postAdminNotice?(content: string): Promise<void>;
   /** 예전 채팅 채널에서 레퍼런스를 옮겨올 때 메시지/원본을 읽는 기능 */
   importSource?: ImportSource;
 }

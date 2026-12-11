@@ -400,8 +400,9 @@ export function createApi(ctx: AppContext): Hono<Env> {
 
   app.get('/api/edits/received', async (c) => {
     const user = requireUser(c);
-    const all = c.req.query('all') === '1' && (await viewerIsAdmin(user.id));
-    return c.json({ items: await publicProposals(await ctx.edits.received(user.id, { all }), user.id), all });
+    const isAdmin = await viewerIsAdmin(user.id);
+    const all = c.req.query('all') === '1' && isAdmin;
+    return c.json({ items: await publicProposals(await ctx.edits.received(user.id, { all, isAdmin }), user.id), all });
   });
 
   app.get('/api/edits/sent', async (c) => {
@@ -698,6 +699,35 @@ export function createApi(ctx: AppContext): Hono<Env> {
       if (importImages.size > (config.lowMemory ? 30 : 200)) importImages.delete(importImages.keys().next().value!);
     }
     return c.body(new Uint8Array(img), 200, { 'Content-Type': 'image/webp', 'Cache-Control': 'private, max-age=3600' });
+  });
+
+  // 자동 분류로 저장 (관리자만): 관리자가 정해 보낸 분류 · 태그로 레퍼런스 봇이 올림. auto-tagged 태그가 붙음
+  const autoLimiter = new RateLimiter(60, 60_000);
+  app.post('/api/admin/import/items/:id/auto', async (c) => {
+    const user = await requireAdmin(c);
+    if (!autoLimiter.take(user.id)) throw new UserError('잠시 후 다시 시도해 주세요.', { status: 429, code: 'rate_limited' });
+    const bot = ctx.bot?.isOnline() && ctx.bot.selfUser ? ctx.bot.selfUser() : null;
+    if (!bot) throw new ServiceUnavailableError('디스코드 봇이 연결되어 있지 않아요.');
+    const body = await c.req.json<Record<string, unknown>>().catch(() => ({}) as Record<string, unknown>);
+    if (!Array.isArray(body.tags)) throw new UserError('tags 가 필요합니다.');
+    const str = (v: unknown) => (v === undefined ? undefined : v === null ? null : String(v));
+    try {
+      const { item, ref } = await importer.autoCommit(
+        Number(c.req.param('id')),
+        {
+          category: body.category === undefined ? undefined : String(body.category),
+          tags: body.tags.map(String),
+          mapName: str(body.mapName),
+          creatorName: str(body.creatorName),
+        },
+        bot,
+        { allowDuplicate: !!body.allowDuplicate },
+      );
+      return c.json({ item, ref: { id: ref.id, siteUrl: refs.siteUrl(ref) } });
+    } catch (err) {
+      if (err instanceof DuplicateError) return duplicateResponse(c, err);
+      throw err;
+    }
   });
 
   app.get('/api/import/suggest', async (c) => {
@@ -1366,7 +1396,7 @@ export function createApi(ctx: AppContext): Hono<Env> {
             avatarUrl: user.avatarUrl,
             isAdmin: ctx.bot?.isOnline() ? await isAdminUser(user.id) : false,
             isMember: ctx.bot?.isOnline() ? await isMemberUser(user.id) : false,
-            pendingEdits: await ctx.edits.pendingCount(user.id),
+            pendingEdits: await ctx.edits.pendingCount(user.id, await isAdminUser(user.id)),
             openReports: ctx.bot?.isOnline() && (await isAdminUser(user.id)) ? await ctx.reports.openCount() : 0,
             pendingShowcase: ctx.bot?.isOnline() && (await isAdminUser(user.id)) ? await ctx.showcase.pendingCount() : 0,
           }
@@ -1411,7 +1441,7 @@ export function createApi(ctx: AppContext): Hono<Env> {
           avatarUrl: user.avatarUrl,
           isAdmin: await isAdminUser(user.id),
           isMember: await isMemberUser(user.id),
-          pendingEdits: await ctx.edits.pendingCount(user.id),
+          pendingEdits: await ctx.edits.pendingCount(user.id, await isAdminUser(user.id)),
         }
       : null;
     if (res.label === 'web') {

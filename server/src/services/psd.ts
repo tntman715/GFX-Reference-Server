@@ -346,6 +346,33 @@ export class PsdService {
     return rows[0] ? mapRow(rows[0]) : null;
   }
 
+  /**
+   * PSD 를 여러 개 한꺼번에 붙일 때 고를 곳: 내가 올렸거나 제작자로 연결된 레퍼런스 · 에셋 중 아직 PSD 가 없는 것 (최근 것부터).
+   * 관리자도 자기 것만 (다른 사람 것에는 그 화면에서 하나씩 붙임).
+   */
+  async attachTargets(actor: Actor, limit = 500) {
+    const rows = await this.db.query<Row>(
+      `SELECT * FROM (
+         SELECT 'ref' AS type, r.id, r.title, r.preview_key, r.preview_width, r.preview_height, r.created_at, r.uploader_id, r.creators
+         FROM refs r WHERE NOT EXISTS (SELECT 1 FROM psds p WHERE p.ref_id = r.id)
+         UNION ALL
+         SELECT 'resource' AS type, s.id, s.title, s.preview_key, s.preview_width, s.preview_height, s.created_at, s.uploader_id, s.creators
+         FROM resources s WHERE s.kind = 'asset' AND NOT EXISTS (SELECT 1 FROM psds p WHERE p.resource_id = s.id)
+       ) x
+       WHERE x.uploader_id = $1 OR x.creators @> $2::jsonb
+       ORDER BY x.created_at DESC
+       LIMIT $3`,
+      [actor.id, JSON.stringify([{ id: actor.id }]), limit],
+    );
+    return rows.map((r) => ({
+      type: r.type as PsdTargetType,
+      id: Number(r.id),
+      title: r.title ?? '',
+      path: r.type === 'ref' ? `#/ref/${r.id}` : `#/res/${r.id}`,
+      preview: r.preview_key ? { url: this.imageUrl(r.preview_key), width: num(r.preview_width) ?? 16, height: num(r.preview_height) ?? 9 } : null,
+    }));
+  }
+
   private async attachable(type: PsdTargetType, id: number, actor: Actor): Promise<PsdTarget> {
     const target = await this.target(type, id);
     if (!target) throw new NotFoundError(type === 'ref' ? `레퍼런스 #${id} 을(를) 찾을 수 없어요.` : `에셋 #${id} 을(를) 찾을 수 없어요.`);
@@ -384,7 +411,9 @@ export class PsdService {
     const st = await fs.statfs(this.config.psd.tempDir).catch(() => null);
     if (st) {
       const free = Number(st.bavail) * Number(st.bsize);
-      const pending = [...this.uploads.values()].reduce((a, s) => a + s.size, 0);
+      // 올리는 중인 것 + 다 받고 텔레그램 차례를 기다리는 것 (여러 개를 이어서 올릴 때 쌓일 수 있음)
+      let pending = [...this.uploads.values()].reduce((a, s) => a + s.size, 0);
+      for (const psdId of this.storing) pending += (await fs.stat(this.tempFile(psdId)).catch(() => null))?.size ?? 0;
       const need = size + Math.min(size, this.store!.maxPartBytes) + pending + 1024 ** 3;
       if (free < need) throw new UserError('서버에 잠시 둘 공간이 모자라요. 잠시 후 다시 시도해 주세요.', { status: 507, code: 'no_space' });
     }

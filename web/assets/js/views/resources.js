@@ -3,7 +3,7 @@ import { emptyState, handleApiError, onPasteImages, openOverlay, requireLogin, R
 import { avatarSrc, clear, debounce, fmtBytes, fmtDate, h, spinner, toast } from '../dom.js';
 import { getLang, t } from '../i18n.js';
 import { store } from '../store.js';
-import { isPsdFile, psdAccessFields, psdBox, psdFileProblem, psdInfo, psdProgress, uploadPsd } from './psd.js';
+import { isPsdFile, psdAccessFields, psdBox, psdFileProblem, psdInfo, queuePsd } from './psd.js';
 import { openReportForm } from './reports.js';
 
 /** 에셋 · 플러그인 · 텍스쳐팩 탭 (종류마다 같은 화면, 태그만 따로) */
@@ -326,7 +326,6 @@ export function openResourceUpload(kind, { navigate } = {}) {
   let stopPaste = null;
   // 에셋: PSD (그리고 디스코드에 못 올리는 큰 압축 파일) 는 PSD 보관소에 따로 보관
   const psdOk = kind === 'asset' && !!psdInfo()?.enabled;
-  const psdJob = {};
 
   openOverlay(
     (close) => {
@@ -338,7 +337,6 @@ export function openResourceUpload(kind, { navigate } = {}) {
       const fileLabel = h('div.drop-inner');
       const imgList = h('div.res-upload-images');
       const psdAccess = psdOk ? psdAccessFields() : null;
-      const psdProg = psdProgress();
       const psdField = psdOk ? h('div', psdAccess.el, h('span.hint', t('psd.assetHint'))) : null;
       if (psdField) psdField.hidden = true;
       const renderFile = () => {
@@ -471,13 +469,9 @@ export function openResourceUpload(kind, { navigate } = {}) {
               const { item } = await api.upload('/api/resources', form);
               toast(t('res.done', { id: item.id }), 'ok');
               if (psdFile) {
-                // 에셋은 만들어졌으니, PSD 가 실패해도 에셋 화면에서 다시 붙일 수 있음
-                try {
-                  await uploadPsd({ resourceId: item.id }, psdFile, psdAccess.value(), { progress: psdProg, job: psdJob });
-                  toast(t('psd.doneWith'), 'ok');
-                } catch (err) {
-                  if (err?.message !== 'cancelled') toast(t('psd.failedWith', { error: err.message }), 'error');
-                }
+                // PSD 는 뒤에서 올림 (창을 닫아도 계속). 실패하면 에셋 화면에서 다시 붙일 수 있음
+                queuePsd({ resourceId: item.id }, psdFile, psdAccess.value(), { title: item.title || `#${item.id}`, path: `#/res/${item.id}` });
+                toast(t('psd.q.added'), 'ok');
               }
               close();
               navigate?.(`#/res/${item.id}`);
@@ -503,7 +497,6 @@ export function openResourceUpload(kind, { navigate } = {}) {
         field('Creators', creators),
         field('Tags', tagRow),
         field('Link', link, t('res.linkHint', { mb })),
-        psdProg.el,
         h('div.row.form-actions', h('button.btn', { type: 'button', onclick: close }, t('edit.cancel')), submit),
       );
     },
@@ -511,7 +504,6 @@ export function openResourceUpload(kind, { navigate } = {}) {
       className: 'panel',
       onClose: () => {
         stopPaste?.();
-        psdJob.cancelled = true;
       },
     },
   );

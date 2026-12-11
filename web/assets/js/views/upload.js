@@ -3,7 +3,7 @@ import { handleApiError, onPasteImages, openOverlay, requireLogin } from '../com
 import { clear, fmtBytes, h, toast } from '../dom.js';
 import { categoryLabel, t } from '../i18n.js';
 import { store } from '../store.js';
-import { psdAccessFields, psdFilePicker, psdInfo, psdProgress, uploadPsd } from './psd.js';
+import { psdAccessFields, psdFilePicker, psdInfo, queuePsd } from './psd.js';
 
 const ACCEPT = 'image/png,image/jpeg,image/webp,image/gif,image/avif';
 
@@ -30,7 +30,6 @@ export function openUploadForm({ navigate } = {}) {
   let category = categories[0]?.key ?? 'gm_thumbnail';
   const tags = new Set();
   let stopPaste = null;
-  const psdJob = {};
 
   openOverlay(
     (close) => {
@@ -148,7 +147,6 @@ export function openUploadForm({ navigate } = {}) {
       const psdPick = psdOn ? psdFilePicker(() => (psdMore.hidden = false)) : null;
       const psdAccess = psdOn ? psdAccessFields() : null;
       const psdMore = h('div', { hidden: true }, psdAccess?.el ?? '');
-      const psdProg = psdProgress();
       const psdWrap = h('div.psd-upload', { hidden: true }, psdPick?.el ?? '', psdMore);
       const psdToggle = h(
         'button.btn.sm.psd-toggle',
@@ -189,14 +187,9 @@ export function openUploadForm({ navigate } = {}) {
           toast(t('upload.done', { id: item.id }), 'ok');
           if (item.compressedFrom) toast(t('upload.shrunk', { from: fmtBytes(item.compressedFrom), to: fmtBytes(item.originalSize) }), 'ok');
           if (psdFile) {
-            // 레퍼런스는 올라갔으니, PSD 가 실패해도 레퍼런스 화면에서 다시 붙일 수 있음
-            submit.textContent = t('psd.sending');
-            try {
-              await uploadPsd({ refId: item.id }, psdFile, psdAccess.value(), { progress: psdProg, job: psdJob });
-              toast(t('psd.doneWith'), 'ok');
-            } catch (err) {
-              if (err?.message !== 'cancelled') toast(t('psd.failedWith', { error: err.message }), 'error');
-            }
+            // PSD 는 뒤에서 올림 (창을 닫아도 계속). 실패하면 레퍼런스 화면에서 다시 붙일 수 있음
+            queuePsd({ refId: item.id }, psdFile, psdAccess.value(), { title: item.title || `#${item.id}`, path: `#/ref/${item.id}` });
+            toast(t('psd.q.added'), 'ok');
           }
           close();
           store.refreshMeta().catch(() => undefined);
@@ -241,7 +234,6 @@ export function openUploadForm({ navigate } = {}) {
         field('Title', title),
         field('Tags', tagRow),
         psdField,
-        psdProg.el,
         dupBox,
         h('div.row.form-actions', h('button.btn', { type: 'button', onclick: close }, t('edit.cancel')), submit),
       );
@@ -250,7 +242,6 @@ export function openUploadForm({ navigate } = {}) {
       className: 'panel',
       onClose: () => {
         stopPaste?.();
-        psdJob.cancelled = true;
         if (previewUrl) URL.revokeObjectURL(previewUrl);
       },
     },

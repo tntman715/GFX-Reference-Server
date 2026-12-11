@@ -305,7 +305,7 @@ describe('PSD 붙이기 (레퍼런스 · 에셋)', () => {
   it('레퍼런스의 제목 · 미리보기를 쓰고, 레퍼런스 화면에서 붙은 PSD 를 알 수 있음', async () => {
     const refId = await makeRef();
     const before = (await (await call(bob, `/api/psd/for/ref/${refId}`)).json()) as any;
-    expect(before).toEqual({ item: null, canAttach: true });
+    expect(before).toMatchObject({ item: null, canAttach: true, title: expect.any(String) });
     expect(((await (await call(carol, `/api/psd/for/ref/${refId}`)).json()) as any).canAttach).toBe(false);
     const id = await upload(bob, fakePsd(300), { visibility: 'public' }, { refId });
     const after = (await (await call(carol, `/api/psd/for/ref/${refId}`)).json()) as any;
@@ -364,6 +364,27 @@ describe('PSD 붙이기 (레퍼런스 · 에셋)', () => {
     plugin.append('linkUrl', 'https://example.com/p.zip');
     const pid = ((await (await call(bob, '/api/resources', { method: 'POST', body: plugin })).json()) as any).item.id;
     expect((await startUpload(bob, 10, { resourceId: pid })).status).toBe(404);
+  });
+
+  it('여러 개 붙이기 목록: 내가 올렸거나 제작자인 레퍼런스 · 에셋 중 PSD 가 없는 것만 (최근 것부터)', async () => {
+    const own = await makeRef(bob);
+    const withPsd = await makeRef(bob);
+    const asCreator = await makeRef(alice, [{ name: '밥', id: bob.id }]);
+    const others = await makeRef(alice);
+    await upload(bob, fakePsd(100), { visibility: 'public' }, { refId: withPsd });
+    const form = new FormData();
+    form.append('kind', 'asset');
+    form.append('title', '템플릿');
+    form.append('withPsd', '1');
+    const assetId = ((await (await call(bob, '/api/resources', { method: 'POST', body: form })).json()) as any).item.id as number;
+
+    const res = await call(bob, '/api/psd/targets');
+    expect(res.status).toBe(200);
+    const items = ((await res.json()) as any).items as { type: string; id: number; path: string; preview: unknown }[];
+    expect(items.map((i) => `${i.type}:${i.id}`)).toEqual([`resource:${assetId}`, `ref:${asCreator}`, `ref:${own}`]);
+    expect(items.find((i) => i.type === 'ref' && i.id === own)).toMatchObject({ path: `#/ref/${own}`, preview: { url: expect.any(String) } });
+    expect(items.some((i) => i.type === 'ref' && (i.id === others || i.id === withPsd))).toBe(false);
+    expect((await call(null, '/api/psd/targets')).status).toBe(401);
   });
 });
 

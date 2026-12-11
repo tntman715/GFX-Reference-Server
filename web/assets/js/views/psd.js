@@ -62,7 +62,8 @@ export function mountPsdList(root, params) {
   const search = h('input.form-input', { type: 'search', value: state.q, placeholder: t('psd.search'), 'aria-label': t('psd.search') });
   const mineSeg = h('div.segmented');
   const results = h('div');
-  root.append(h('div.page-head', h('div', h('h1', 'PSD'), h('p', t('psd.lead', { max: size(info?.maxBytes ?? 0) })))), h('div.res-toolbar', search, mineSeg), results);
+  const bulk = info?.enabled ? h('button.btn', { type: 'button', onclick: () => openPsdBulk() }, t('psd.bulk.open')) : null;
+  root.append(h('div.page-head', h('div', h('h1', 'PSD'), h('p', t('psd.lead', { max: size(info?.maxBytes ?? 0) }))), bulk ?? ''), h('div.res-toolbar', search, mineSeg), results);
   if (!info?.enabled) {
     results.append(emptyState(t('psd.off')));
     return {};
@@ -121,7 +122,15 @@ export function mountPsdList(root, params) {
   );
   renderMine();
   reload();
-  return { destroy: () => grid?.destroy() };
+  // 올리기 목록에서 PSD 를 다 올리면 목록을 새로 읽음
+  const onChanged = debounce(reload, 800);
+  window.addEventListener('psd:changed', onChanged);
+  return {
+    destroy: () => {
+      grid?.destroy();
+      window.removeEventListener('psd:changed', onChanged);
+    },
+  };
 }
 
 /** 예전 주소 (#/psd/:id, 디스코드 DM) → 붙은 레퍼런스 · 에셋 화면으로 */
@@ -231,27 +240,51 @@ export function psdBox(type, id) {
   const el = h('div.psd-box', { hidden: true });
   if (!psdInfo()?.enabled) return el;
   let poll = null;
+  let last = null;
+  let seen = false;
   const load = async () => {
     clearTimeout(poll);
     try {
-      render(await api.get(`/api/psd/for/${type}/${id}`));
+      render((last = await api.get(`/api/psd/for/${type}/${id}`)));
     } catch {
       el.hidden = true;
     }
   };
-  function render({ item, canAttach }) {
+  // 올리기 목록이 바뀌면 다시 그리고, 이곳에 붙일 PSD 를 다 올리면 다시 읽음 (화면을 떠나면 그만 들음)
+  const onQueue = (e) => {
+    seen ||= el.isConnected;
+    if (seen && !el.isConnected) {
+      window.removeEventListener('psd:queue', onQueue);
+      window.removeEventListener('psd:changed', onQueue);
+      return;
+    }
+    if (e.type === 'psd:changed') {
+      if (e.detail?.key === `${type}:${id}`) load();
+    } else if (last && !last.item) {
+      render(last);
+    }
+  };
+  window.addEventListener('psd:queue', onQueue);
+  window.addEventListener('psd:changed', onQueue);
+  function render({ item, canAttach, title }) {
     clear(el);
     el.dataset.has = item ? '1' : '';
-    if (!item && !canAttach) {
+    const queued = !item && queuedFor(type, id);
+    if (!item && !canAttach && !queued) {
       el.hidden = true;
       return;
     }
     el.hidden = false;
+    if (queued) {
+      el.dataset.has = '1';
+      el.append(h('div.field-label', 'PSD'), h('p.hint', t('psd.q.here', { name: queued.file.name })));
+      return;
+    }
     if (!item) {
       el.append(
         h('div.field-label', 'PSD'),
         h('p.hint', t('psd.attachHint')),
-        h('button.btn.sm', { onclick: () => openPsdAttach(type, id, { onDone: load }) }, t('psd.attach')),
+        h('button.btn.sm', { onclick: () => openPsdAttach(type, id, { title }) }, t('psd.attach')),
       );
       return;
     }
@@ -549,24 +582,6 @@ export function psdAccessFields() {
   };
 }
 
-/** 진행 막대 */
-export function psdProgress() {
-  const bar = h('div.psd-bar', h('i'));
-  const label = h('span.hint');
-  const el = h('div.psd-progress', { hidden: true }, bar, label);
-  return {
-    el,
-    set(done, total, text) {
-      el.hidden = false;
-      bar.firstChild.style.width = `${Math.round((done / Math.max(total, 1)) * 100)}%`;
-      label.textContent = text ?? `${size(done)} / ${size(total)} (${Math.round((done / Math.max(total, 1)) * 100)}%)`;
-    },
-    hide() {
-      el.hidden = true;
-    },
-  };
-}
-
 /**
  * PSD 를 조각으로 나눠 올리고 레퍼런스 · 에셋에 붙임.
  * target: { refId } 또는 { resourceId }. job.cancelled 를 true 로 바꾸면 멈춤.
@@ -662,72 +677,401 @@ export function psdFilePicker(onPick) {
   return { el: h('div', input, zone), file: () => file };
 }
 
-/** 이미 있는 레퍼런스 · 에셋에 PSD 붙이기 */
-export function openPsdAttach(type, id, { onDone } = {}) {
+// ── 올리기 목록: 뒤에서 하나씩 차례로 올림 ──────────────
+// 창을 닫거나 다른 페이지로 옮겨도 계속 올라감 (브라우저 탭만 열려 있으면 됨). 오른쪽 아래에 진행 상황.
+
+const queue = { jobs: [], running: false, panel: null, collapsed: false };
+const ACTIVE = new Set(['waiting', 'uploading']);
+const keyOf = (target) => (target.refId ? `ref:${target.refId}` : `resource:${target.resourceId}`);
+
+function leaveGuard(e) {
+  e.preventDefault();
+  e.returnValue = '';
+}
+
+function queueChanged() {
+  const busy = queue.jobs.some((j) => ACTIVE.has(j.state));
+  window.removeEventListener('beforeunload', leaveGuard);
+  if (busy) window.addEventListener('beforeunload', leaveGuard);
+  // 다 끝나면 몇 초 뒤 접어서 화면을 덜 가림 (실패한 게 있으면 펼친 채로)
+  clearTimeout(queue.foldTimer);
+  if (!busy && queue.jobs.length && !queue.jobs.some((j) => j.state === 'failed')) {
+    queue.foldTimer = setTimeout(() => {
+      queue.collapsed = true;
+      renderQueue();
+    }, 6000);
+  }
+  renderQueue();
+  window.dispatchEvent(new CustomEvent('psd:queue'));
+}
+
+/** 이 레퍼런스 · 에셋에 붙이려고 올리는 중이거나 차례를 기다리는 PSD */
+export const queuedFor = (type, id) => queue.jobs.find((j) => j.key === `${type}:${id}` && ACTIVE.has(j.state)) ?? null;
+
+/** PSD 를 올리기 목록에 넣음. target: { refId } 또는 { resourceId } */
+export function queuePsd(target, file, access, { title, path } = {}) {
+  queue.jobs.push({ key: keyOf(target), target, file, access, title: title || file.name, path, state: 'waiting', done: 0, text: '', ctl: {}, waits: 0 });
+  queue.collapsed = false;
+  queueChanged();
+  runQueue();
+}
+
+async function runQueue() {
+  if (queue.running) return;
+  queue.running = true;
+  try {
+    for (let job; (job = queue.jobs.find((j) => j.state === 'waiting')); ) {
+      job.state = 'uploading';
+      job.ctl = {};
+      job.done = 0;
+      job.text = '';
+      queueChanged();
+      try {
+        job.item = await uploadPsd(job.target, job.file, job.access, {
+          job: job.ctl,
+          progress: {
+            set(done, _total, text) {
+              job.done = done;
+              job.text = text ?? '';
+              updateRow(job);
+            },
+            hide() {},
+          },
+        });
+        job.state = 'done';
+        window.dispatchEvent(new CustomEvent('psd:changed', { detail: { key: job.key } }));
+      } catch (err) {
+        if (job.ctl.cancelled || err?.message === 'cancelled') {
+          job.state = 'cancelled';
+        } else if (err instanceof ApiError && err.status === 429 && job.waits < 30) {
+          // 너무 자주 올리거나 다른 사람들이 올리는 중이면 잠깐 기다렸다가 다시
+          job.waits++;
+          job.state = 'waiting';
+          job.text = t('psd.q.busy');
+          queueChanged();
+          await new Promise((r) => setTimeout(r, 20_000));
+          continue;
+        } else {
+          job.state = 'failed';
+          // 서버가 거절한 이유는 그대로, 그 밖(연결 끊김, 파일을 못 읽음)은 알아듣기 쉬운 말로
+          job.error = err instanceof ApiError ? err.message : t('psd.q.netFail');
+        }
+      }
+      queueChanged();
+    }
+  } finally {
+    queue.running = false;
+  }
+}
+
+function cancelJob(job) {
+  if (job.state === 'uploading') {
+    if (!window.confirm(t('psd.cancelConfirm'))) return;
+    job.ctl.cancelled = true;
+    job.text = t('psd.q.cancelling');
+    updateRow(job);
+  } else if (job.state === 'waiting') {
+    job.state = 'cancelled';
+    queueChanged();
+  }
+}
+
+function retryJob(job) {
+  Object.assign(job, { state: 'waiting', error: null, done: 0, text: '', waits: 0 });
+  queueChanged();
+  runQueue();
+}
+
+function statusText(job) {
+  switch (job.state) {
+    case 'waiting':
+      return job.text || t('psd.q.waiting');
+    case 'uploading':
+      return job.text || t('psd.sending');
+    case 'done':
+      return t('psd.q.done');
+    case 'cancelled':
+      return t('psd.q.cancelled');
+    default:
+      return `⚠️ ${job.error ?? ''}`;
+  }
+}
+
+function updateRow(job) {
+  if (!job.ui) return;
+  job.ui.bar.hidden = job.state !== 'uploading';
+  job.ui.bar.firstChild.style.width = `${Math.round((job.done / Math.max(job.file.size, 1)) * 100)}%`;
+  job.ui.status.textContent = statusText(job);
+}
+
+function queueRow(job) {
+  const bar = h('div.psd-bar', h('i'));
+  const status = h('span.psd-queue-status');
+  job.ui = { bar, status };
+  const name = job.path && job.state === 'done' ? h('a', { href: job.path }, job.title) : h('b', job.title);
+  const actions = [];
+  if (ACTIVE.has(job.state)) actions.push(h('button.btn.sm.ghost', { type: 'button', title: t('psd.q.cancel'), 'aria-label': t('psd.q.cancel'), onclick: () => cancelJob(job) }, '×'));
+  if (job.state === 'failed' || job.state === 'cancelled') actions.push(h('button.btn.sm', { type: 'button', onclick: () => retryJob(job) }, t('psd.q.retry')));
+  const row = h(
+    'div.psd-queue-row',
+    { dataset: { state: job.state } },
+    h('div.psd-queue-top', h('div.psd-queue-name', name, h('span.faint', `${job.file.name} · ${size(job.file.size)}`)), ...actions),
+    bar,
+    status,
+  );
+  updateRow(job);
+  return row;
+}
+
+function renderQueue() {
+  const jobs = queue.jobs;
+  if (!jobs.length) {
+    queue.panel?.remove();
+    queue.panel = null;
+    return;
+  }
+  if (!queue.panel) {
+    queue.panel = h('section.psd-queue', { 'aria-label': t('psd.q.title') });
+    document.body.append(queue.panel);
+  }
+  const busy = jobs.filter((j) => ACTIVE.has(j.state)).length;
+  const done = jobs.filter((j) => j.state === 'done').length;
+  const failed = jobs.filter((j) => j.state === 'failed').length;
+  const head = h(
+    'div.psd-queue-head',
+    h(
+      'button.psd-queue-toggle',
+      {
+        type: 'button',
+        'aria-expanded': String(!queue.collapsed),
+        onclick: () => {
+          queue.collapsed = !queue.collapsed;
+          renderQueue();
+        },
+      },
+      h('b', t('psd.q.title')),
+      h('span.faint', busy ? t('psd.q.count', { done, all: done + busy }) : failed ? t('psd.q.someFailed', { n: failed }) : t('psd.q.allDone')),
+      h('span.psd-queue-caret', queue.collapsed ? '▴' : '▾'),
+    ),
+    busy
+      ? null
+      : h(
+          'button.btn.sm.ghost',
+          {
+            type: 'button',
+            title: t('psd.q.close'),
+            'aria-label': t('psd.q.close'),
+            onclick: () => {
+              queue.jobs = [];
+              queueChanged();
+            },
+          },
+          '×',
+        ),
+  );
+  const body = h('div.psd-queue-body', { hidden: queue.collapsed }, h('div.psd-queue-list', ...jobs.map(queueRow)), busy ? h('p.psd-queue-note', t('psd.q.keepTab')) : null);
+  clear(queue.panel).append(head, body);
+}
+
+// ── 이미 있는 레퍼런스 · 에셋에 PSD 하나 붙이기 ─────────
+
+export function openPsdAttach(type, id, { title, onDone } = {}) {
   if (!requireLogin(t('psd.loginReason'))) return;
   const info = psdInfo();
   if (!info?.available) return void toast(t('psd.unavailable'), 'error');
-  const job = {};
   openOverlay(
     (close) => {
       const picker = psdFilePicker();
       const access = psdAccessFields();
-      const progress = psdProgress();
-      const submit = h('button.btn.primary', { type: 'submit' }, t('psd.submit'));
       return h(
         'form.edit-form',
         {
-          onsubmit: async (e) => {
+          onsubmit: (e) => {
             e.preventDefault();
-            if (submit.disabled) return;
             const file = picker.file();
             if (!file) return toast(t('psd.needFile'), 'error');
             const problem = access.check();
             if (problem) return toast(problem, 'error');
-            submit.disabled = true;
-            submit.textContent = t('psd.sending');
-            try {
-              const item = await uploadPsd(type === 'ref' ? { refId: id } : { resourceId: id }, file, access.value(), { progress, job });
-              toast(t('psd.done', { id: item.id }), 'ok');
-              close();
-              onDone?.(item);
-            } catch (err) {
-              if (err?.message !== 'cancelled') handleApiError(err);
-              progress.hide();
-            } finally {
-              submit.disabled = false;
-              submit.textContent = t('psd.submit');
-            }
+            if (queuedFor(type, id)) return toast(t('psd.q.already'), 'error');
+            queuePsd(type === 'ref' ? { refId: id } : { resourceId: id }, file, access.value(), {
+              title: title || `#${id}`,
+              path: type === 'ref' ? `#/ref/${id}` : `#/res/${id}`,
+            });
+            toast(t('psd.q.added'), 'ok');
+            close();
+            onDone?.();
           },
         },
         h('h3', t('psd.attachTitle')),
         h('p.muted', t('psd.uploadLead')),
         picker.el,
         access.el,
-        progress.el,
-        h(
-          'div.row.form-actions',
-          h(
-            'button.btn',
-            {
-              type: 'button',
-              onclick: () => {
-                if (job.id && !window.confirm(t('psd.cancelConfirm'))) return;
-                close();
-              },
-            },
-            t('edit.cancel'),
-          ),
-          submit,
-        ),
+        h('div.row.form-actions', h('button.btn', { type: 'button', onclick: close }, t('edit.cancel')), h('button.btn.primary', { type: 'submit' }, t('psd.submit'))),
       );
     },
-    {
-      className: 'panel',
-      onClose: () => {
-        job.cancelled = true;
-      },
+    { className: 'panel' },
+  );
+}
+
+// ── PSD 여러 개 한꺼번에 붙이기 ─────────────────────────
+
+/** 파일 이름과 제목이 얼마나 비슷한지 (0 ~ 1) */
+const normName = (s) =>
+  (s ?? '')
+    .toLowerCase()
+    .replace(/\.[^.]+$/, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+function nameScore(fileName, title) {
+  const a = normName(fileName);
+  const b = normName(title);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const A = a.replace(/ /g, '');
+  const B = b.replace(/ /g, '');
+  if (A === B) return 1;
+  if (Math.min(A.length, B.length) >= 3 && (A.includes(B) || B.includes(A))) return 0.8;
+  const ta = new Set(a.split(' ').filter((w) => w.length > 1));
+  const tb = new Set(b.split(' ').filter((w) => w.length > 1));
+  if (!ta.size || !tb.size) return 0;
+  return [...ta].filter((w) => tb.has(w)).length / Math.max(ta.size, tb.size);
+}
+
+export function openPsdBulk() {
+  if (!requireLogin(t('psd.loginReason'))) return;
+  const info = psdInfo();
+  if (!info?.available) return void toast(t('psd.unavailable'), 'error');
+  openOverlay(
+    (close) => {
+      const exts = info.extensions ?? ['.psd', '.psb'];
+      const rows = [];
+      let targets = null;
+      const tKey = (tg) => `${tg.type}:${tg.id}`;
+      const list = h('div.psd-bulk-list');
+      const access = psdAccessFields();
+      const submit = h('button.btn.primary', { type: 'submit', disabled: true }, t('psd.bulk.submit', { n: 0 }));
+      const input = h('input', { type: 'file', multiple: true, accept: exts.join(','), hidden: true });
+      const zone = h(
+        'button.drop-zone.psd-drop',
+        { type: 'button', onclick: () => input.click() },
+        h('div.drop-inner', h('b', t('psd.bulk.pick')), h('span.hint', t('psd.fileHint', { exts: exts.join(' '), max: size(info.maxBytes ?? 0) }))),
+      );
+      const body = h('div', spinner());
+
+      const label = (tg) => `${tg.type === 'ref' ? 'Reference' : 'Asset'} #${tg.id} · ${tg.title || t('psd.bulk.untitled')}`;
+      const used = (except) => new Set(rows.filter((r) => r !== except && r.select.value).map((r) => r.select.value));
+
+      const refresh = () => {
+        const counts = new Map();
+        for (const r of rows) if (r.select.value) counts.set(r.select.value, (counts.get(r.select.value) ?? 0) + 1);
+        for (const r of rows) {
+          const tg = targets.find((x) => tKey(x) === r.select.value);
+          clear(r.thumb).append(tg?.preview ? h('img', { src: tg.preview.url, alt: '' }) : h('span.res-ext', tg ? '—' : '?'));
+          r.row.classList.toggle('bad', !r.select.value || counts.get(r.select.value) > 1);
+        }
+        submit.disabled = !rows.length;
+        submit.textContent = t('psd.bulk.submit', { n: rows.length });
+      };
+
+      const addFiles = (files) => {
+        for (const f of files) {
+          const problem = psdFileProblem(f);
+          if (problem) {
+            toast(`${f.name}: ${problem}`, 'error');
+            continue;
+          }
+          if (rows.some((r) => r.file.name === f.name && r.file.size === f.size)) continue;
+          const select = h('select.form-input', { 'aria-label': t('psd.bulk.choose') }, h('option', { value: '' }, t('psd.bulk.choose')), ...targets.map((tg) => h('option', { value: tKey(tg) }, label(tg))));
+          // 파일 이름과 제목이 비슷한 곳을 미리 골라 둠 (다른 파일이 고른 곳은 빼고)
+          const taken = used(null);
+          let best = null;
+          let bestScore = 0.5;
+          for (const tg of targets) {
+            if (taken.has(tKey(tg))) continue;
+            const sc = nameScore(f.name, tg.title);
+            if (sc > bestScore) [best, bestScore] = [tg, sc];
+          }
+          if (best) select.value = tKey(best);
+          const r = { file: f, select, thumb: h('div.psd-bulk-thumb') };
+          r.row = h(
+            'div.psd-bulk-row',
+            r.thumb,
+            h('div.psd-bulk-main', h('div.psd-bulk-file', h('b', f.name), h('span.faint', ` ${size(f.size)}`)), select),
+            h(
+              'button.btn.sm.ghost',
+              {
+                type: 'button',
+                title: t('psd.remove'),
+                'aria-label': t('psd.remove'),
+                onclick: () => {
+                  rows.splice(rows.indexOf(r), 1);
+                  r.row.remove();
+                  refresh();
+                },
+              },
+              '×',
+            ),
+          );
+          select.addEventListener('change', refresh);
+          rows.push(r);
+          list.append(r.row);
+        }
+        refresh();
+      };
+
+      input.addEventListener('change', () => {
+        addFiles([...(input.files ?? [])]);
+        input.value = '';
+      });
+      zone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        zone.classList.add('over');
+      });
+      zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+      zone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        zone.classList.remove('over');
+        addFiles([...(e.dataTransfer?.files ?? [])]);
+      });
+
+      api
+        .get('/api/psd/targets')
+        .then(({ items }) => {
+          // 지금 올리기 목록에 있는 곳은 뺌
+          targets = items.filter((tg) => !queuedFor(tg.type, tg.id));
+          if (!targets.length) return void clear(body).append(emptyState(t('psd.bulk.none')));
+          clear(body).append(zone, input, list, access.el, h('p.hint', t('psd.bulk.accessHint')));
+        })
+        .catch((err) => clear(body).append(emptyState(err.message)));
+
+      return h(
+        'form.edit-form.psd-bulk',
+        {
+          onsubmit: (e) => {
+            e.preventDefault();
+            if (!rows.length) return;
+            refresh();
+            if (rows.some((r) => !r.select.value)) return toast(t('psd.bulk.needTarget'), 'error');
+            if (new Set(rows.map((r) => r.select.value)).size !== rows.length) return toast(t('psd.bulk.sameTarget'), 'error');
+            const problem = access.check();
+            if (problem) return toast(problem, 'error');
+            const value = access.value();
+            for (const r of rows) {
+              const tg = targets.find((x) => tKey(x) === r.select.value);
+              queuePsd(tg.type === 'ref' ? { refId: tg.id } : { resourceId: tg.id }, r.file, value, { title: tg.title || `#${tg.id}`, path: tg.path });
+            }
+            toast(t('psd.bulk.queued', { n: rows.length }), 'ok');
+            close();
+          },
+        },
+        h('h3', t('psd.bulk.title')),
+        h('p.muted', t('psd.bulk.lead')),
+        body,
+        h('div.row.form-actions', h('button.btn', { type: 'button', onclick: close }, t('edit.cancel')), submit),
+      );
     },
+    { className: 'panel' },
   );
 }
 

@@ -1065,6 +1065,12 @@ export function createApi(ctx: AppContext): Hono<Env> {
     return c.json({ users: [...found.values()].slice(0, 15) });
   });
 
+  // 여러 개 한꺼번에 붙이기: 내가 PSD 를 붙일 수 있는 레퍼런스 · 에셋 (아직 PSD 없는 것)
+  app.get('/api/psd/targets', async (c) => {
+    const user = await requireMember(c);
+    return c.json({ items: await psd.attachTargets({ id: user.id, isAdmin: await viewerIsAdmin(user.id) }) });
+  });
+
   // 레퍼런스 · 에셋 화면에서: 붙은 PSD 와, 내가 붙일 수 있는지
   app.get('/api/psd/for/:type/:id', async (c) => {
     const type = c.req.param('type') === 'resource' ? 'resource' : c.req.param('type') === 'ref' ? 'ref' : null;
@@ -1078,6 +1084,7 @@ export function createApi(ctx: AppContext): Hono<Env> {
     return c.json({
       item: visible ? (await psdPublic([item], actor))[0] : null,
       canAttach: !item && psd.enabled && psd.canAttach(target, actor),
+      title: target.title,
     });
   });
 

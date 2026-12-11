@@ -18,6 +18,10 @@ import { SiteStats } from './services/site-stats.js';
 import { VideoService } from './services/videos.js';
 import { YoutubeKeyStore } from './services/youtube-key.js';
 import { createStorage } from './storage/index.js';
+import { LocalPsdStore } from './psd/local-store.js';
+import { TelegramPsdStore } from './psd/telegram-store.js';
+import type { PsdFileStore } from './psd/types.js';
+import { PsdService } from './services/psd.js';
 import { logger } from './util/log.js';
 
 const log = logger('app');
@@ -50,9 +54,10 @@ export async function createContext(config: Config): Promise<AppContext> {
   await youtubeKey.load();
   const siteStats = new SiteStats(db, { timezone: config.timezone });
   siteStats.start();
-  const ctx: AppContext = { config, db, storage, refs, community, bot: null, importer: null!, edits: null!, boards: new BoardService(db), resources: null!, reports: null!, showcase: null!, youtubeKey, siteStats, videos: new VideoService(db, refs) };
+  const ctx: AppContext = { config, db, storage, refs, community, bot: null, importer: null!, edits: null!, boards: new BoardService(db), resources: null!, reports: null!, showcase: null!, psd: null!, youtubeKey, siteStats, videos: new VideoService(db, refs) };
   ctx.resources = new ResourceService(db, storage, new LocalResourceStore(path.join(config.dataDir, 'resources')), config);
   ctx.showcase = createShowcase(ctx);
+  ctx.psd = createPsd(ctx, psdStoreFor(config, community));
   ctx.reports = createReports(ctx);
   ctx.importer = new ImportService(db, refs, () => ctx.bot?.importSource ?? null);
   ctx.edits = new EditService(
@@ -74,6 +79,32 @@ export function createShowcase(ctx: AppContext, overrides: Partial<ConstructorPa
     notifier: () => (ctx.bot?.isOnline() ? ctx.bot : null),
     siteUrl: (p) => `${config.publicBaseUrl}/${p}`,
     ...overrides,
+  });
+}
+
+/** PSD 보관소: 텔레그램(실제 서버) · 로컬 폴더(테스트) · 없음 */
+export function psdStoreFor(config: Config, community: CommunityService): PsdFileStore | null {
+  if (config.psd.store === 'local') return new LocalPsdStore(path.join(config.dataDir, 'psd-store'));
+  if (config.psd.store === 'telegram' && config.psd.telegram) {
+    return new TelegramPsdStore({
+      ...config.psd.telegram,
+      loadSession: () => community.kvGet<string>('telegram:session'),
+      saveSession: (s) => community.kvSet('telegram:session', s),
+    });
+  }
+  return null;
+}
+
+/** PSD 공유: 역할 확인 · DM 은 디스코드 봇이 켜져 있을 때만 */
+export function createPsd(ctx: AppContext, store: PsdFileStore | null): PsdService {
+  return new PsdService(ctx.db, ctx.storage, store, ctx.config, {
+    guild: () => {
+      const bot = ctx.bot;
+      if (!bot?.isOnline() || !bot.memberRoleIds) return null;
+      return { roleIds: (id) => bot.memberRoleIds!(id), memberInfo: bot.memberInfo ? (id) => bot.memberInfo!(id) : undefined };
+    },
+    notifier: () => (ctx.bot?.isOnline() ? ctx.bot : null),
+    siteUrl: (p) => `${ctx.config.publicBaseUrl}/${p}`,
   });
 }
 

@@ -41,6 +41,7 @@ import {
 import { reactionPointsText } from '../config.js';
 import type { AppContext, BotBridge } from '../context.js';
 import { auditRepo } from '../repos/audit.js';
+import { usersRepo } from '../repos/users.js';
 import type { SearchOptions } from '../repos/references.js';
 import { type CreateReferenceInput, DuplicateError } from '../services/references.js';
 import type { Reference } from '../types.js';
@@ -55,6 +56,8 @@ import { TierRoleSync } from './tier-roles.js';
 import { DiscordResourceStore } from './resource-store.js';
 import type { ReportNotice } from '../services/reports.js';
 import type { ShowcaseRequest } from '../services/showcase.js';
+import { fmtMb, type Psd } from '../services/psd.js';
+import type { UserInfo } from '../types.js';
 import { RESOURCE_KINDS, type ResourceKind } from '../services/resources.js';
 import { TIERS, tierInfo } from '../tiers.js';
 import { DiscordImportSource } from './import-source.js';
@@ -276,6 +279,77 @@ export class BotRuntime implements BotBridge {
     if (!member) return false;
     if (member.permissions.has(PermissionFlagsBits.ManageGuild)) return true;
     return member.roles.cache.some((r) => this.config.discord.adminRoleIds.includes(r.id));
+  }
+
+  // ── PSD 공유 ────────────────────────────────────────────
+
+  private async guildMember(userId: string) {
+    const guildId = this.config.discord.guildId;
+    if (!guildId || !this.client.isReady()) return null;
+    const guild = await this.client.guilds.fetch(guildId);
+    return guild.members.fetch(userId).catch(() => null);
+  }
+
+  /** 서버 멤버면 역할 ID 목록, 아니면 null */
+  async memberRoleIds(userId: string): Promise<string[] | null> {
+    const member = await this.guildMember(userId);
+    return member ? [...member.roles.cache.keys()] : null;
+  }
+
+  async memberInfo(userId: string): Promise<UserInfo | null> {
+    const member = await this.guildMember(userId);
+    return member ? userInfo(member.user, member) : null;
+  }
+
+  /** 고를 수 있는 역할 (@everyone, 봇 역할 빼고 위에서부터) */
+  async guildRoles(): Promise<{ id: string; name: string; color: number }[]> {
+    const guildId = this.config.discord.guildId;
+    if (!guildId || !this.client.isReady()) return [];
+    const guild = await this.client.guilds.fetch(guildId);
+    const roles = await guild.roles.fetch();
+    return [...roles.values()]
+      .filter((r) => r.id !== guild.id && !r.managed)
+      .sort((a, b) => b.position - a.position)
+      .map((r) => ({ id: r.id, name: r.name, color: r.color }));
+  }
+
+  async searchMembers(query: string): Promise<UserInfo[]> {
+    const guildId = this.config.discord.guildId;
+    if (!guildId || !this.client.isReady() || !query.trim()) return [];
+    const guild = await this.client.guilds.fetch(guildId);
+    const found = await guild.members.search({ query: query.trim().slice(0, 32), limit: 10 });
+    return [...found.values()].filter((m) => !m.user.bot).map((m) => userInfo(m.user, m));
+  }
+
+  private psdRequestEmbed(psd: Psd, requester: UserInfo, note: string | null, siteUrl: string, result?: string) {
+    const embed = new EmbedBuilder()
+      .setTitle(`📦 PSD 받기 신청 · #${psd.id} ${psd.title}`.slice(0, 256))
+      .setURL(siteUrl)
+      .setColor(result ? 0x777777 : BRAND_COLOR)
+      .addFields(
+        { name: '신청한 사람', value: `<@${requester.id}> (${requester.displayName ?? requester.username})`, inline: true },
+        { name: '파일', value: `${psd.fileName} · ${fmtMb(psd.fileSize)}`.slice(0, 1024), inline: true },
+        ...(note ? [{ name: '남긴 말', value: note.slice(0, 1024), inline: false }] : []),
+      )
+      .setTimestamp(new Date());
+    if (result) embed.setDescription(result);
+    return embed;
+  }
+
+  /** 받기 신청을 올린 사람에게 DM 으로 (승인 / 거절 버튼) */
+  async psdAccessRequest(psd: Psd, requester: UserInfo, note: string | null, siteUrl: string): Promise<void> {
+    const owner = await this.client.users.fetch(psd.uploaderId);
+    await owner.send({
+      embeds: [this.psdRequestEmbed(psd, requester, note, siteUrl)],
+      components: [
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder().setCustomId(`psd:grant:${psd.id}:${requester.id}`).setLabel('승인').setStyle(ButtonStyle.Success),
+          new ButtonBuilder().setCustomId(`psd:deny:${psd.id}:${requester.id}`).setLabel('거절').setStyle(ButtonStyle.Danger),
+          new ButtonBuilder().setURL(siteUrl).setLabel('사이트에서 보기').setStyle(ButtonStyle.Link),
+        ),
+      ],
+      allowedMentions: { parse: [] },
+    });
   }
 
   // ── 라우팅 ──────────────────────────────────────────────
@@ -822,8 +896,17 @@ export class BotRuntime implements BotBridge {
   // ── 버튼 ────────────────────────────────────────────────
 
   private async onButton(i: ButtonInteraction): Promise<void> {
-    const [kind, a, b] = i.customId.split(':');
+    const [kind, a, b, c] = i.customId.split(':');
     switch (kind) {
+      case 'psd': {
+        // PSD 받기 신청 승인 / 거절 (올린 사람의 DM 에서)
+        const action = a === 'grant' ? 'grant' : 'deny';
+        const res = await this.ctx.psd.decide(Number(b), c, action, { id: i.user.id, isAdmin: false });
+        const requester = (await usersRepo.get(this.ctx.db, c).catch(() => null)) ?? { id: c, username: c };
+        const result = action === 'grant' ? '✅ 승인했어요. 이제 받을 수 있어요.' : '🙅 거절했어요.';
+        await i.update({ embeds: [this.psdRequestEmbed(res.psd, requester, null, this.ctx.psd.siteUrl(res.psd), result)], components: [] });
+        return;
+      }
       case 'sc': {
         // 쇼케이스 재생목록 요청 승인 / 거절 (관리자만)
         const actor = actorOf(i, this.config);
@@ -898,6 +981,7 @@ export class BotRuntime implements BotBridge {
       case 'del': {
         if (a === 'no') return void (await i.update({ content: '삭제를 취소했어요.', components: [] }));
         const ref = await this.refs.delete(Number(b), actorOf(i, this.config));
+        void this.ctx.psd.removeOrphans().catch(() => undefined);
         await i.update({ content: `🗑️ **#${ref.id} · ${ref.title}** 을(를) 삭제했어요.`, components: [] });
         return;
       }

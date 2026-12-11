@@ -420,6 +420,63 @@ CREATE TABLE showcase_removed (
 );
 `,
   },
+  {
+    id: 13,
+    name: 'psd_sharing',
+    sql: `
+-- PSD 공유: 레퍼런스나 에셋에 PSD 원본을 붙임. 파일은 텔레그램 비공개 채널에 조각으로 보관하고, 여기에는 정보와 공개 범위만
+-- 레퍼런스 · 에셋이 지워지면 연결이 비고(NULL), 서버가 곧 텔레그램 조각까지 지움
+CREATE TABLE psds (
+  id              SERIAL PRIMARY KEY,
+  ref_id          INTEGER UNIQUE REFERENCES refs(id) ON DELETE SET NULL,
+  resource_id     INTEGER UNIQUE REFERENCES resources(id) ON DELETE SET NULL,
+  uploader_id     TEXT NOT NULL REFERENCES users(discord_id),
+  file_name       TEXT NOT NULL,
+  file_size       BIGINT NOT NULL,
+  -- public / members / roles / users / request / private
+  visibility      TEXT NOT NULL DEFAULT 'members',
+  role_ids        JSONB NOT NULL DEFAULT '[]',
+  -- storing(텔레그램에 올리는 중) / ready / failed
+  status          TEXT NOT NULL DEFAULT 'storing',
+  status_error    TEXT,
+  downloads       INTEGER NOT NULL DEFAULT 0,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX psds_created_idx ON psds (created_at DESC);
+CREATE INDEX psds_uploader_idx ON psds (uploader_id);
+
+-- 파일 조각 (텔레그램 메시지 하나 = 조각 하나, 최대 1900MB)
+CREATE TABLE psd_parts (
+  psd_id      INTEGER NOT NULL REFERENCES psds(id) ON DELETE CASCADE,
+  idx         INTEGER NOT NULL,
+  size        BIGINT NOT NULL,
+  chat_id     TEXT NOT NULL,
+  message_id  TEXT NOT NULL,
+  PRIMARY KEY (psd_id, idx)
+);
+
+-- 받을 수 있는 사람 (지정한 사람 / 신청 후 승인)
+CREATE TABLE psd_access (
+  psd_id      INTEGER NOT NULL REFERENCES psds(id) ON DELETE CASCADE,
+  user_id     TEXT NOT NULL,
+  status      TEXT NOT NULL,  -- granted / pending / denied
+  note        TEXT,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  decided_at  TIMESTAMPTZ,
+  PRIMARY KEY (psd_id, user_id)
+);
+
+-- 다운로드 기록 (제작자가 봄. 관리자와 올린 사람 본인은 남기지 않음)
+CREATE TABLE psd_downloads (
+  id          SERIAL PRIMARY KEY,
+  psd_id      INTEGER NOT NULL REFERENCES psds(id) ON DELETE CASCADE,
+  user_id     TEXT NOT NULL,
+  at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX psd_downloads_psd_idx ON psd_downloads (psd_id, at DESC);
+`,
+  },
 ];
 
 function sqlString(s: string): string {

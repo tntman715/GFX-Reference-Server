@@ -4,6 +4,7 @@ import { avatarSrc, clear, copyText, fmtBytes, fmtDate, h, spinner, toast } from
 import { categoryLabel, t } from '../i18n.js';
 import { store } from '../store.js';
 import { canEditRef, openEditForm, proposalCard } from './edits.js';
+import { psdBox } from './psd.js';
 import { openReportForm } from './reports.js';
 
 /** 레퍼런스 상세 (오버레이) */
@@ -242,6 +243,8 @@ export function openDetail(id, { onClose, navigate }) {
 
     // 항목 이름(Category, Map …)은 두 언어 모두 영어
     const similarEl = h('div');
+    // 붙은 PSD (받기 · 신청 · 관리) 또는 붙이기 버튼
+    const psdEl = psdBox('ref', ref.id);
     const kv = h('dl.kv');
     const row = (k, v) => kv.append(h('dt', k), h('dd', v));
     row('Category', categoryLabel(cat));
@@ -306,6 +309,7 @@ export function openDetail(id, { onClose, navigate }) {
           'div.detail-info',
           h('h2', h('span.id', `#${ref.id}`), ref.title),
           kv,
+          psdEl,
           h(
             'div',
             h('div.field-label', 'Tags'),
@@ -390,7 +394,8 @@ export function openDetail(id, { onClose, navigate }) {
                     'button.btn.sm.danger',
                     {
                       onclick: async () => {
-                        if (!window.confirm(t('detail.deleteConfirm', { id: ref.id, title: ref.title }))) return;
+                        const ask = t('detail.deleteConfirm', { id: ref.id, title: ref.title }) + (psdEl.dataset.has ? `\n\n${t('psd.alsoDeleted')}` : '');
+                        if (!window.confirm(ask)) return;
                         try {
                           await api.post(`/api/refs/${ref.id}/delete`);
                           toast(t('detail.deleted', { id: ref.id }), 'ok');

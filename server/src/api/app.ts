@@ -27,6 +27,7 @@ import type { SearchOptions } from '../repos/references.js';
 import sharp from 'sharp';
 import { toJpegThumb } from '../services/image.js';
 import { DuplicateError } from '../services/references.js';
+import { PSD_EXTENSIONS, PSD_LIMITS, PSD_VISIBILITIES } from '../services/psd.js';
 import { REPORT_REASONS } from '../services/reports.js';
 import { isResourceKind, RESOURCE_KIND_KEYS, RESOURCE_KINDS, RESOURCE_LIMITS } from '../services/resources.js';
 import { SHOWCASE_SORTS, type ShowcaseSort, SYNC_HOURS } from '../services/showcase.js';
@@ -183,6 +184,14 @@ export function createApi(ctx: AppContext): Hono<Env> {
       resourceKinds: RESOURCE_KIND_KEYS.map((key) => ({ key, ...RESOURCE_KINDS[key], points: config.scoring.pointsPerResource[key] })),
       reportReasons: Object.entries(REPORT_REASONS).map(([key, label]) => ({ key, label })),
       showcase: { points: config.scoring.pointsPerShowcase, playlist: ctx.showcase.playlistEnabled },
+      psd: {
+        enabled: ctx.psd.enabled,
+        available: ctx.psd.available,
+        maxBytes: ctx.psd.maxBytes,
+        chunkBytes: PSD_LIMITS.chunkBytes,
+        extensions: PSD_EXTENSIONS,
+        visibilities: PSD_VISIBILITIES,
+      },
       stats,
       bot: { online: botOnline },
       archive: { available: refs.archiveAvailable, kind: config.archiveDriver },
@@ -348,6 +357,7 @@ export function createApi(ctx: AppContext): Hono<Env> {
   app.post('/api/refs/:id/delete', async (c) => {
     const user = requireUser(c);
     const ref = await refs.delete(refIdParam(c), { id: user.id, isAdmin: await viewerIsAdmin(user.id) });
+    void ctx.psd.removeOrphans().catch(() => undefined);
     log.info(`#${ref.id} 사이트에서 삭제 by ${user.username}`);
     return c.json({ ok: true, id: ref.id });
   });
@@ -965,6 +975,7 @@ export function createApi(ctx: AppContext): Hono<Env> {
         images: await Promise.all(files('images').map(toUpload)),
         youtube: text('youtube'),
         linkUrl: text('linkUrl'),
+        withPsd: text('withPsd') === '1' && ctx.psd.enabled,
         uploader: user,
       });
       return c.json({ item: ctx.resources.toPublic(res) });
@@ -974,10 +985,276 @@ export function createApi(ctx: AppContext): Hono<Env> {
   app.post('/api/resources/:id/delete', async (c) => {
     const user = requireUser(c);
     const res = await ctx.resources.delete(refIdParam(c), { id: user.id, isAdmin: await viewerIsAdmin(user.id) });
+    void ctx.psd.removeOrphans().catch(() => undefined);
     return c.json({ ok: true, id: res.id });
   });
 
   // 종류별 태그 관리 (관리자)
+  // ── PSD 공유 (파일은 텔레그램 비공개 채널, 받을 때 이 서버가 꺼내서 전달) ──
+  const psd = ctx.psd;
+  const psdActor = async (c: Context<Env>) => {
+    const user = c.get('user');
+    return user ? { id: user.id, isAdmin: await viewerIsAdmin(user.id) } : null;
+  };
+  const listParam = (v: unknown) =>
+    (typeof v === 'string' ? v : '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  let rolesCache: { at: number; roles: { id: string; name: string; color: number }[] } | null = null;
+  const guildRoles = async () => {
+    if (rolesCache && Date.now() - rolesCache.at < 5 * 60_000) return rolesCache.roles;
+    const roles = ctx.bot?.isOnline() && ctx.bot.guildRoles ? await ctx.bot.guildRoles().catch(() => []) : [];
+    rolesCache = { at: Date.now(), roles };
+    return roles;
+  };
+  const psdPublic = async (items: Awaited<ReturnType<typeof psd.require>>[], actor: { id: string; isAdmin: boolean } | null) => {
+    const roles = await guildRoles();
+    return Promise.all(
+      items.map(async (p) => {
+        const out = psd.toPublic(p, await psd.access(p, actor));
+        return { ...out, roles: p.roleIds.map((id) => roles.find((r) => r.id === id) ?? { id, name: '(지워진 역할)', color: 0 }) };
+      }),
+    );
+  };
+  // 받기는 서버를 거쳐서 하므로 동시에 너무 많이 받지 않도록
+  const psdDownloads = new Map<string, number>();
+  let psdDownloadsTotal = 0;
+  const PSD_DL_PER_USER = 2;
+  const PSD_DL_TOTAL = 6;
+
+  app.get('/api/psd', async (c) => {
+    const q = c.req.query();
+    const actor = await psdActor(c);
+    const pageSize = intParam(q.limit, 24, 1, 60);
+    const page = intParam(q.page, 1, 1, 10_000);
+    const offset = (page - 1) * pageSize;
+    const { items, total } = await psd.list({
+      q: q.q?.slice(0, 200),
+      viewerId: actor?.id ?? null,
+      uploaderId: q.mine === '1' && actor ? actor.id : q.uploader,
+      limit: pageSize,
+      offset,
+    });
+    return c.json({ items: await psdPublic(items, actor), total, page, pageSize, hasMore: offset + items.length < total });
+  });
+
+  app.get('/api/psd/roles', async (c) => {
+    await requireMember(c);
+    return c.json({ roles: await guildRoles() });
+  });
+
+  app.get('/api/psd/members', async (c) => {
+    await requireMember(c);
+    const q = (c.req.query('q') ?? '').trim().slice(0, 40);
+    if (!q) return c.json({ users: [] });
+    const found = new Map<string, { id: string; name: string; username: string; avatarUrl: string | null }>();
+    if (ctx.bot?.isOnline() && ctx.bot.searchMembers) {
+      for (const u of await ctx.bot.searchMembers(q).catch(() => [])) {
+        found.set(u.id, { id: u.id, name: u.displayName || u.username, username: u.username, avatarUrl: u.avatarUrl ?? null });
+      }
+    }
+    const like = `%${q.replace(/[\\%_]/g, (m) => '\\' + m)}%`;
+    const rows = await ctx.db.query<{ discord_id: string; username: string; display_name: string | null; avatar_url: string | null }>(
+      'SELECT discord_id, username, display_name, avatar_url FROM users WHERE username ILIKE $1 OR display_name ILIKE $1 OR discord_id = $2 ORDER BY username LIMIT 10',
+      [like, q],
+    );
+    for (const r of rows) {
+      if (!found.has(r.discord_id)) found.set(r.discord_id, { id: r.discord_id, name: r.display_name || r.username, username: r.username, avatarUrl: r.avatar_url });
+    }
+    return c.json({ users: [...found.values()].slice(0, 15) });
+  });
+
+  // 레퍼런스 · 에셋 화면에서: 붙은 PSD 와, 내가 붙일 수 있는지
+  app.get('/api/psd/for/:type/:id', async (c) => {
+    const type = c.req.param('type') === 'resource' ? 'resource' : c.req.param('type') === 'ref' ? 'ref' : null;
+    if (!type) throw new NotFoundError('없는 주소예요.');
+    const id = refIdParam(c);
+    const actor = await psdActor(c);
+    const target = await psd.target(type, id);
+    if (!target) return c.json({ item: null, canAttach: false });
+    const item = await psd.forTarget(type, id);
+    const visible = item && (item.status === 'ready' || actor?.id === item.uploaderId || actor?.isAdmin);
+    return c.json({
+      item: visible ? (await psdPublic([item], actor))[0] : null,
+      canAttach: !item && psd.enabled && psd.canAttach(target, actor),
+    });
+  });
+
+  app.get('/api/psd/:id', async (c) => {
+    const actor = await psdActor(c);
+    const item = await psd.require(refIdParam(c));
+    if (item.status !== 'ready' && actor?.id !== item.uploaderId && !actor?.isAdmin) throw new NotFoundError(`PSD #${item.id} 을(를) 찾을 수 없어요.`);
+    const [out] = await psdPublic([item], actor);
+    return c.json({ item: out });
+  });
+
+  app.post('/api/psd/uploads', async (c) => {
+    const user = await requireMember(c);
+    if (!uploadLimiter.take(user.id)) throw new UserError('잠시 후 다시 시도해 주세요.', { status: 429, code: 'rate_limited' });
+    type Body = { fileName?: string; size?: number; refId?: number; resourceId?: number };
+    const body = await c.req.json<Body>().catch(() => ({}) as Body);
+    const actor = { id: user.id, isAdmin: await viewerIsAdmin(user.id) };
+    return c.json(await psd.startUpload(user, actor, { fileName: body.fileName, size: body.size, refId: Number(body.refId) || null, resourceId: Number(body.resourceId) || null }));
+  });
+
+  app.post(
+    '/api/psd/uploads/:upload/chunk',
+    bodyLimit({ maxSize: PSD_LIMITS.chunkBytes + 64 * 1024, onError: (c) => c.json({ error: '조각이 너무 커요.', code: 'too_large' }, 413) }),
+    async (c) => {
+      const user = requireUser(c);
+      const offset = Number(c.req.query('offset'));
+      const data = new Uint8Array(await c.req.arrayBuffer());
+      return c.json(await psd.writeChunk(user, c.req.param('upload'), offset, data));
+    },
+  );
+
+  app.post('/api/psd/uploads/:upload/cancel', async (c) => {
+    const user = requireUser(c);
+    await psd.cancelUpload(user, c.req.param('upload'));
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/psd/uploads/:upload/finish', async (c) => {
+    const user = await requireMember(c);
+    type Body = { visibility?: string; roleIds?: string[]; userIds?: string[] };
+    const body = await c.req.json<Body>().catch(() => ({}) as Body);
+    const actor = { id: user.id, isAdmin: await viewerIsAdmin(user.id) };
+    const item = await psd.finishUpload(user, actor, c.req.param('upload'), {
+      visibility: body.visibility ?? null,
+      roleIds: Array.isArray(body.roleIds) ? body.roleIds.map(String) : [],
+      userIds: Array.isArray(body.userIds) ? body.userIds.map(String) : [],
+    });
+    const [out] = await psdPublic([item], actor);
+    return c.json({ item: out });
+  });
+
+  app.on(['GET', 'HEAD'], '/api/psd/:id/download', async (c) => {
+    const user = requireUser(c);
+    const actor = { id: user.id, isAdmin: await viewerIsAdmin(user.id) };
+    const item = await psd.require(refIdParam(c));
+    const access = await psd.access(item, actor);
+    if (!access.canDownload) {
+      if (access.reason === 'not_ready') throw new UserError('아직 보관 중인 파일이에요. 잠시 후 다시 시도해 주세요.', { status: 409, code: 'not_ready' });
+      throw new ForbiddenError('이 PSD 를 받을 수 있는 권한이 없어요.');
+    }
+    // 이어받기: bytes=시작-끝 (하나만)
+    const total = item.fileSize;
+    let range: { start: number; end: number } | undefined;
+    const header = c.req.header('range');
+    if (header) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+      let start = m && m[1] ? Number(m[1]) : NaN;
+      let end = m && m[2] ? Number(m[2]) : total - 1;
+      if (m && !m[1] && m[2]) {
+        start = Math.max(0, total - Number(m[2]));
+        end = total - 1;
+      }
+      end = Math.min(end, total - 1);
+      if (!m || !Number.isFinite(start) || start > end) {
+        return c.body(null, 416, { 'Content-Range': `bytes */${total}` });
+      }
+      range = { start, end };
+    }
+    const filename = item.fileName;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': contentDisposition('attachment', filename),
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, no-store',
+      'Access-Control-Expose-Headers': 'Content-Disposition',
+    };
+    const start = range?.start ?? 0;
+    const end = range?.end ?? total - 1;
+    headers['Content-Length'] = String(end - start + 1);
+    if (range) headers['Content-Range'] = `bytes ${start}-${end}/${total}`;
+    const status = range ? 206 : 200;
+    // 사이트는 받기 전에 HEAD 로 먼저 확인함 (권한 · 혼잡) — 실패하면 브라우저에 오류 화면 대신 알림을 띄우려고
+    const mine = psdDownloads.get(user.id) ?? 0;
+    if (mine >= PSD_DL_PER_USER) throw new UserError('한 번에 두 개까지만 받을 수 있어요. 받던 것이 끝나면 다시 시도해 주세요.', { status: 429, code: 'too_many_downloads' });
+    if (psdDownloadsTotal >= PSD_DL_TOTAL) throw new UserError('지금 받는 사람이 많아요. 잠시 후 다시 시도해 주세요.', { status: 429, code: 'busy' });
+    if (c.req.method === 'HEAD') return c.body(null, status, headers);
+    const opened = await psd.open(item, range);
+    psdDownloads.set(user.id, mine + 1);
+    psdDownloadsTotal++;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      psdDownloadsTotal--;
+      const n = (psdDownloads.get(user.id) ?? 1) - 1;
+      if (n > 0) psdDownloads.set(user.id, n);
+      else psdDownloads.delete(user.id);
+    };
+    if (start === 0) await psd.recordDownload(item, actor).catch((err) => log.warn(`PSD #${item.id} 다운로드 기록 실패`, err));
+    const it = opened.body[Symbol.asyncIterator]();
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(ctrl) {
+        try {
+          const { value, done } = await it.next();
+          if (done) {
+            ctrl.close();
+            release();
+          } else ctrl.enqueue(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+        } catch (err) {
+          log.error(`PSD #${item.id} 보내기 실패`, err);
+          ctrl.error(err);
+          release();
+        }
+      },
+      async cancel() {
+        release();
+        await it.return?.(undefined).catch(() => undefined);
+      },
+    });
+    return new Response(stream, { status, headers });
+  });
+
+  app.post('/api/psd/:id/request', async (c) => {
+    const user = requireUser(c);
+    const body = await c.req.json<{ note?: string }>().catch(() => ({}) as { note?: string });
+    return c.json({ status: await psd.requestAccess(refIdParam(c), user, body.note ?? null) });
+  });
+
+  app.get('/api/psd/:id/access', async (c) => {
+    const user = requireUser(c);
+    return c.json({ items: await psd.accessList(refIdParam(c), { id: user.id, isAdmin: await viewerIsAdmin(user.id) }) });
+  });
+
+  app.post('/api/psd/:id/access', async (c) => {
+    const user = requireUser(c);
+    const body = await c.req.json<{ userId?: string; action?: string }>().catch(() => ({}) as { userId?: string; action?: string });
+    const action = body.action === 'deny' ? 'deny' : body.action === 'remove' ? 'remove' : 'grant';
+    const res = await psd.decide(refIdParam(c), String(body.userId ?? ''), action, { id: user.id, isAdmin: await viewerIsAdmin(user.id) });
+    return c.json({ status: res.status });
+  });
+
+  app.get('/api/psd/:id/downloads', async (c) => {
+    const user = requireUser(c);
+    const item = await psd.require(refIdParam(c));
+    return c.json({ items: await psd.downloadLog(item, { id: user.id, isAdmin: await viewerIsAdmin(user.id) }) });
+  });
+
+  app.post('/api/psd/:id', async (c) => {
+    const user = requireUser(c);
+    const body = await c.req
+      .json<{ visibility?: string; roleIds?: string[] }>()
+      .catch(() => ({}) as Record<string, never>);
+    const actor = { id: user.id, isAdmin: await viewerIsAdmin(user.id) };
+    const item = await psd.update(refIdParam(c), actor, {
+      visibility: body.visibility ?? null,
+      roleIds: Array.isArray(body.roleIds) ? body.roleIds.map(String) : undefined,
+    });
+    const [out] = await psdPublic([item], actor);
+    return c.json({ item: out });
+  });
+
+  app.post('/api/psd/:id/delete', async (c) => {
+    const user = requireUser(c);
+    const item = await psd.delete(refIdParam(c), { id: user.id, isAdmin: await viewerIsAdmin(user.id) });
+    return c.json({ ok: true, id: item.id });
+  });
+
   app.post('/api/admin/resource-tags', async (c) => {
     const user = await requireAdmin(c);
     const body = await c.req.json<{ kind?: string; name?: string; description?: string }>().catch(() => ({}) as Record<string, never>);

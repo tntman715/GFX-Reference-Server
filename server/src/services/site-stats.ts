@@ -26,6 +26,7 @@ export const STAT_PAGES = [
   'plugins',
   'texturepacks',
   'showcase',
+  'psd',
   'detail',
   'resource',
   'profile',

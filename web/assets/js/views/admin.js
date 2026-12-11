@@ -40,6 +40,7 @@ const PAGE_LABELS = {
   plugins: 'Plugins',
   texturepacks: 'Texture packs',
   showcase: 'Showcase',
+  psd: 'PSD',
   detail: '레퍼런스 크게 보기',
   resource: '자료 상세',
   profile: '프로필',
@@ -283,6 +284,7 @@ const ACTION_GROUPS = [
   ['showcase-request', '재생목록 승인 · 연동'],
   ['showcase', '쇼케이스 삭제'],
   ['video', '제작과정 영상 삭제'],
+  ['psd', 'PSD 수정 · 삭제'],
   ['resource', '자료 삭제'],
   ['names', '이름 통일'],
   ['import', '가져오기'],
@@ -296,6 +298,7 @@ function targetLink(e) {
   if (e.targetType === 'ref' && !e.action.endsWith('delete')) return h('a', { href: `#/ref/${id}` }, `#${id}`);
   if (e.targetType === 'resource' && !e.action.endsWith('delete')) return h('a', { href: `#/res/${id}` }, `자료 #${id}`);
   if (e.targetType === 'showcase' && !e.action.endsWith('delete')) return h('a', { href: `#/showcase/${id}` }, `쇼케이스 #${id}`);
+  if (e.targetType === 'psd' && !e.action.endsWith('delete')) return h('a', { href: `#/psd/${id}` }, `PSD #${id}`);
   if (e.targetType === 'user') return h('a', { href: `#/user/${id}` }, '대상 프로필');
   return null;
 }

@@ -39,6 +39,14 @@ Checks before any commit: `cd server && npx tsc --noEmit -p . && npx vitest run`
   (buttons in the admin channel or on the site) and `YOUTUBE_API_KEY`.
 - Points: uploads, weighted reactions, accepted edits, resources, speedart videos, showcase videos, admin adjustments.
   Relative tiers with Discord roles (top 5 Diamond, then 20/40/60/80% Titanium/Platinum/Gold/Silver, rest Bronze).
+- PSDs (up to 4GB) are attached to a reference or an asset (`psds.ref_id` / `resource_id`, one each) and use its
+  picture and title; `#/psd` only lists them. Who may attach: the item's uploader, a linked creator, or an admin.
+  Templates go to Assets (a PSD dropped in the asset upload is routed to PSD storage). Files sit in a private
+  Telegram channel through a Telegram bot (GramJS, `server/src/psd/telegram-store.ts`, 1900MiB parts). Browsers
+  upload 8MB chunks to `PSD_TEMP_DIR` (outside `data/`); downloads stream through the server with Range support.
+  Deleting the reference / asset deletes its PSD (`removeOrphans`). The uploader picks who can download
+  (public / members / roles / users / request / private). Admins can download everything and are never logged;
+  the site says so on purpose (owner's decision).
 - Reports go to `REPORT_CHANNEL_ID`; members can import old chat posts (`#/import`); edit proposals; personal boards.
 
 ## Hosting and deploy (only from the owner's PC — the SSH key is not in this repo)
@@ -56,6 +64,9 @@ A cloud or remote session cannot deploy. Push the branch and ask the owner to de
 If GitHub rejects pushes ("fatal error in commit_refs"), it is on GitHub's side; retrying later has worked.
 
 ## Open items
+
+- PSD sharing is off until the owner fills the `TELEGRAM_*` lines in the server `.env` (steps in `server/.env.example`).
+  The Telegram store itself has only been tested with the local store in its place.
 
 - Pinterest board import is on hold (the public RSS feed only shows the latest ~25 pins; the official API needs app review).
   Instead `chrome-extension/` (MV3) saves single pictures into a local box and uploads them with a source URL (`refs.source_url`).

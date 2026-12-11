@@ -128,6 +128,21 @@ const EnvSchema = z.object({
   /** 주간 하이라이트 기준 시간대 */
   TIMEZONE: z.string().default('Asia/Seoul'),
 
+  // ── PSD 공유 (텔레그램 비공개 채널에 보관) ─────────────────
+  /** my.telegram.org 에서 받은 개발자 번호 */
+  TELEGRAM_API_ID: z.preprocess((v) => (v === '' ? undefined : v), z.coerce.number().int().positive().optional()),
+  TELEGRAM_API_HASH: optionalString,
+  /** @BotFather 로 만든 텔레그램 봇 토큰 */
+  TELEGRAM_BOT_TOKEN: optionalString,
+  /** 봇을 관리자로 넣은 비공개 채널 ID (-100 으로 시작) */
+  TELEGRAM_CHANNEL_ID: optionalString,
+  /** telegram(기본, 위 값이 다 있을 때) · local(테스트용, DATA_DIR/psd-store) · off */
+  PSD_STORE: z.preprocess((v) => (v === '' ? undefined : v), z.enum(['telegram', 'local', 'off']).optional()),
+  /** PSD 파일 최대 크기 (MB). 1900MB 보다 크면 서버가 나눠서 보관 */
+  PSD_MAX_MB: z.coerce.number().positive().default(4096),
+  /** 올리는 중인 PSD 를 잠깐 두는 폴더 (데이터 폴더 백업에 섞이지 않도록 따로) */
+  PSD_TEMP_DIR: z.string().default('./psd-tmp'),
+
   // ── 인증 ────────────────────────────────────────────────
   SESSION_DAYS: z.coerce.number().int().positive().default(30),
   PLUGIN_TOKEN_DAYS: z.coerce.number().int().positive().default(180),
@@ -183,6 +198,12 @@ export interface Config {
   };
   scoring: ScoringConfig;
   youtube: { apiKey?: string };
+  psd: {
+    store: 'telegram' | 'local' | 'off';
+    maxBytes: number;
+    tempDir: string;
+    telegram?: { apiId: number; apiHash: string; botToken: string; channelId?: string };
+  };
   reactionEmojis: string[];
   weeklyHighlight: boolean;
   timezone: string;
@@ -270,6 +291,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     };
   }
 
+  const telegramReady = !!(e.TELEGRAM_API_ID && e.TELEGRAM_API_HASH && e.TELEGRAM_BOT_TOKEN);
+  const psdStore = e.PSD_STORE ?? (telegramReady ? 'telegram' : 'off');
+  if (psdStore === 'telegram' && !telegramReady) {
+    throw new ConfigError('PSD_STORE=telegram 이면 TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_BOT_TOKEN 이 필요합니다.');
+  }
+  if (e.TELEGRAM_CHANNEL_ID && !/^-100\d{5,}$/.test(e.TELEGRAM_CHANNEL_ID)) {
+    throw new ConfigError('TELEGRAM_CHANNEL_ID 는 -100 으로 시작하는 숫자예요 (예: -1001234567890).');
+  }
+
   const reactionEmojis = [...new Set(e.REACTION_EMOJIS.split(',').map(normalizeEmoji).filter(Boolean))];
   if (reactionEmojis.length === 0) throw new ConfigError('REACTION_EMOJIS 에 최소 1개의 이모지가 필요합니다.');
   if (reactionEmojis.length > 5) throw new ConfigError('REACTION_EMOJIS 는 최대 5개까지 설정할 수 있습니다.');
@@ -335,6 +365,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       reactionPoints: pointsByEmoji,
     },
     youtube: { apiKey: e.YOUTUBE_API_KEY },
+    psd: {
+      store: psdStore,
+      maxBytes: Math.round(e.PSD_MAX_MB * 1024 * 1024),
+      tempDir: path.resolve(e.PSD_TEMP_DIR),
+      telegram: telegramReady
+        ? { apiId: e.TELEGRAM_API_ID!, apiHash: e.TELEGRAM_API_HASH!, botToken: e.TELEGRAM_BOT_TOKEN!, channelId: e.TELEGRAM_CHANNEL_ID }
+        : undefined,
+    },
     reactionEmojis,
     weeklyHighlight: e.WEEKLY_HIGHLIGHT,
     timezone: e.TIMEZONE,

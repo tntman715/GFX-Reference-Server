@@ -5,6 +5,7 @@ import type { BoardService } from './services/boards.js';
 import type { CommunityService } from './services/community.js';
 import type { EditService } from './services/edits.js';
 import type { ImportService, ImportSource } from './services/importer.js';
+import type { Psd, PsdService } from './services/psd.js';
 import type { ReferenceService } from './services/references.js';
 import type { ReportNotice, ReportService } from './services/reports.js';
 import type { ResourceService } from './services/resources.js';
@@ -13,7 +14,7 @@ import type { SiteStats } from './services/site-stats.js';
 import type { VideoService } from './services/videos.js';
 import type { YoutubeKeyStore } from './services/youtube-key.js';
 import type { PreviewStorage } from './storage/types.js';
-import type { Reference } from './types.js';
+import type { Reference, UserInfo } from './types.js';
 
 /** API 가 디스코드 봇에게 부탁하는 기능 */
 export interface BotBridge {
@@ -33,6 +34,15 @@ export interface BotBridge {
   postReport?(notice: ReportNotice): Promise<void>;
   /** 쇼케이스 재생목록 가져오기 요청을 관리자 채널에 올리기 (승인 / 거절 버튼) */
   postShowcaseRequest?(req: ShowcaseRequest, links: { playlistUrl: string; adminUrl: string }): Promise<void>;
+  /** 디스코드 서버에서 그 사람의 역할 ID (멤버가 아니면 null) — PSD 공개 범위 확인 */
+  memberRoleIds?(userId: string): Promise<string[] | null>;
+  /** 서버 역할 목록 (PSD 공개 범위에서 고르기) */
+  guildRoles?(): Promise<{ id: string; name: string; color: number }[]>;
+  /** 서버 멤버 이름으로 찾기 (PSD 받을 사람 고르기) */
+  searchMembers?(query: string): Promise<UserInfo[]>;
+  memberInfo?(userId: string): Promise<UserInfo | null>;
+  /** PSD 받기 신청을 올린 사람에게 DM (승인 / 거절 버튼) */
+  psdAccessRequest?(psd: Psd, requester: UserInfo, note: string | null, siteUrl: string): Promise<void>;
   /** 예전 채팅 채널에서 레퍼런스를 옮겨올 때 메시지/원본을 읽는 기능 */
   importSource?: ImportSource;
 }
@@ -50,6 +60,8 @@ export interface AppContext {
   reports: ReportService;
   videos: VideoService;
   showcase: ShowcaseService;
+  /** PSD 공유 (파일은 텔레그램 비공개 채널에) */
+  psd: PsdService;
   /** 쇼케이스 재생목록 가져오기용 유튜브 API 키 (사이트에서 넣은 키 → 없으면 .env) */
   youtubeKey: YoutubeKeyStore;
   /** 관리자 전용 방문 통계 (하루 합계 숫자만) */

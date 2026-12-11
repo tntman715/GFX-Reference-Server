@@ -3,6 +3,7 @@ import { handleApiError, onPasteImages, openOverlay, requireLogin } from '../com
 import { clear, fmtBytes, h, toast } from '../dom.js';
 import { categoryLabel, t } from '../i18n.js';
 import { store } from '../store.js';
+import { psdAccessFields, psdFilePicker, psdInfo, psdProgress, uploadPsd } from './psd.js';
 
 const ACCEPT = 'image/png,image/jpeg,image/webp,image/gif,image/avif';
 
@@ -29,6 +30,7 @@ export function openUploadForm({ navigate } = {}) {
   let category = categories[0]?.key ?? 'gm_thumbnail';
   const tags = new Set();
   let stopPaste = null;
+  const psdJob = {};
 
   openOverlay(
     (close) => {
@@ -141,6 +143,26 @@ export function openUploadForm({ navigate } = {}) {
       }
       renderTags();
 
+      // PSD 원본도 같이 (선택). 레퍼런스를 올린 뒤 이어서 올림
+      const psdOn = !!psdInfo()?.enabled;
+      const psdPick = psdOn ? psdFilePicker(() => (psdMore.hidden = false)) : null;
+      const psdAccess = psdOn ? psdAccessFields() : null;
+      const psdMore = h('div', { hidden: true }, psdAccess?.el ?? '');
+      const psdProg = psdProgress();
+      const psdWrap = h('div.psd-upload', { hidden: true }, psdPick?.el ?? '', psdMore);
+      const psdToggle = h(
+        'button.btn.sm.psd-toggle',
+        {
+          type: 'button',
+          onclick: () => {
+            psdWrap.hidden = !psdWrap.hidden;
+            psdToggle.classList.toggle('on', !psdWrap.hidden);
+          },
+        },
+        t('psd.withRef'),
+      );
+      const psdField = psdOn ? field('PSD', h('div', psdToggle, psdWrap), t('psd.withRefHint')) : null;
+
       const dupBox = h('div.upload-dup');
       const submit = h('button.btn.primary', { type: 'submit' }, t('upload.submit'));
 
@@ -157,12 +179,25 @@ export function openUploadForm({ navigate } = {}) {
         form.append('creators', creators.value);
         form.append('tags', [...tags].join(','));
         if (allowDuplicate) form.append('allowDuplicate', '1');
+        const psdFile = psdWrap.hidden ? null : psdPick?.file();
+        const psdProblem = psdFile ? psdAccess.check() : null;
+        if (psdProblem) return toast(psdProblem, 'error');
         submit.disabled = true;
         submit.textContent = file.size > keepBytes ? t('upload.shrinking') : t('upload.sending');
         try {
           const { item } = await api.upload('/api/refs', form);
           toast(t('upload.done', { id: item.id }), 'ok');
           if (item.compressedFrom) toast(t('upload.shrunk', { from: fmtBytes(item.compressedFrom), to: fmtBytes(item.originalSize) }), 'ok');
+          if (psdFile) {
+            // 레퍼런스는 올라갔으니, PSD 가 실패해도 레퍼런스 화면에서 다시 붙일 수 있음
+            submit.textContent = t('psd.sending');
+            try {
+              await uploadPsd({ refId: item.id }, psdFile, psdAccess.value(), { progress: psdProg, job: psdJob });
+              toast(t('psd.doneWith'), 'ok');
+            } catch (err) {
+              if (err?.message !== 'cancelled') toast(t('psd.failedWith', { error: err.message }), 'error');
+            }
+          }
           close();
           store.refreshMeta().catch(() => undefined);
           navigate?.(`#/ref/${item.id}`);
@@ -205,6 +240,8 @@ export function openUploadForm({ navigate } = {}) {
         field('Creators', creators, t('edit.creatorsHint')),
         field('Title', title),
         field('Tags', tagRow),
+        psdField,
+        psdProg.el,
         dupBox,
         h('div.row.form-actions', h('button.btn', { type: 'button', onclick: close }, t('edit.cancel')), submit),
       );
@@ -213,6 +250,7 @@ export function openUploadForm({ navigate } = {}) {
       className: 'panel',
       onClose: () => {
         stopPaste?.();
+        psdJob.cancelled = true;
         if (previewUrl) URL.revokeObjectURL(previewUrl);
       },
     },

@@ -4,7 +4,9 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { LocalArchive } from '../src/archive/local.js';
 import { LocalResourceStore } from '../src/archive/local-resources.js';
-import { createReports, createShowcase } from '../src/app.js';
+import { createPsd, createReports, createShowcase } from '../src/app.js';
+import { LocalPsdStore } from '../src/psd/local-store.js';
+import type { PsdService } from '../src/services/psd.js';
 import type { PlaylistApi, PlaylistItem, ShowcaseService } from '../src/services/showcase.js';
 import { loadConfig } from '../src/config.js';
 import type { AppContext, BotBridge } from '../src/context.js';
@@ -47,13 +49,14 @@ async function freshDb(): Promise<Db> {
     await migrate(sharedDb);
   }
   await sharedDb.exec(`
-    TRUNCATE audit_log, site_stats_daily, showcase_removed, showcases, showcase_requests, ref_videos, reports, resource_tag_links, resource_tags, resources, board_items, boards, edit_proposals, import_items, refs, ref_tags, reactions, users, score_adjustments, api_tokens, device_codes, kv, tags RESTART IDENTITY CASCADE;
+    TRUNCATE psd_downloads, psd_access, psd_parts, psds, audit_log, site_stats_daily, showcase_removed, showcases, showcase_requests, ref_videos, reports, resource_tag_links, resource_tags, resources, board_items, boards, edit_proposals, import_items, refs, ref_tags, reactions, users, score_adjustments, api_tokens, device_codes, kv, tags RESTART IDENTITY CASCADE;
     ${DEFAULT_TAGS.map((t) => `INSERT INTO tags (grp, name, description, created_by) VALUES ('gd', '${t.name}', '${t.description}', 'system'), ('nongd', '${t.name}', '${t.description}', 'system');`).join('\n')}
   `);
   return sharedDb;
 }
 
-export async function makeContext(env: Record<string, string> = {}, bot: BotBridge | null = null): Promise<AppContext & { tmp: string }> {
+/** psdPartBytes: 테스트에서 큰 파일 나누기를 보려고 조각 크기를 작게 */
+export async function makeContext(env: Record<string, string> = {}, bot: BotBridge | null = null, opts: { psdPartBytes?: number } = {}): Promise<AppContext & { tmp: string }> {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gfx-test-'));
   const config = loadConfig({
     NODE_ENV: 'test',
@@ -61,6 +64,7 @@ export async function makeContext(env: Record<string, string> = {}, bot: BotBrid
     DATA_DIR: tmp,
     WEB_DIR: path.resolve(import.meta.dirname, '../../web'),
     PUBLIC_BASE_URL: 'http://localhost:3000',
+    PSD_TEMP_DIR: path.join(tmp, 'psd-tmp'),
     ...env,
   });
   const realDb = await freshDb();
@@ -74,6 +78,7 @@ export async function makeContext(env: Record<string, string> = {}, bot: BotBrid
     resources: new ResourceService(db, storage, new LocalResourceStore(path.join(tmp, 'resources')), config),
     reports: null! as ReportService,
     showcase: null! as ShowcaseService,
+    psd: null! as PsdService,
     siteStats: new SiteStats(db, { timezone: config.timezone }),
     // 테스트에서는 키를 유튜브에 확인하지 않음 ('bad' 가 들어간 키는 안 되는 키)
     youtubeKey: new YoutubeKeyStore(db, config.youtube.apiKey, {
@@ -91,6 +96,7 @@ export async function makeContext(env: Record<string, string> = {}, bot: BotBrid
   });
   await ctx.youtubeKey.load();
   ctx.reports = createReports(ctx);
+  ctx.psd = createPsd(ctx, new LocalPsdStore(path.join(tmp, 'psd-store'), opts.psdPartBytes));
   ctx.importer = new ImportService(db, refs, () => ctx.bot?.importSource ?? null);
   ctx.edits = new EditService(
     db,

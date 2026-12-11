@@ -82,6 +82,8 @@ export interface CreateResourceInput {
   /** 유튜브 주소 여러 개 (줄바꿈 / 쉼표) */
   youtube?: string | null;
   linkUrl?: string | null;
+  /** 에셋: 파일 대신 바로 이어서 PSD 를 붙임 (큰 템플릿 PSD) */
+  withPsd?: boolean;
   uploader: UserInfo;
 }
 
@@ -280,7 +282,7 @@ export class ResourceService {
     const file = input.file?.buffer?.length ? input.file : null;
     const linkUrl = clean(input.linkUrl, 500) || null;
     if (linkUrl && !/^https?:\/\/[^\s]+$/i.test(linkUrl)) throw new UserError('링크는 http:// 또는 https:// 로 시작해야 해요.');
-    if (!file && !linkUrl) throw new UserError('올릴 파일을 고르거나 다운로드 링크를 적어 주세요.');
+    if (!file && !linkUrl && !(input.withPsd && kind === 'asset')) throw new UserError('올릴 파일을 고르거나 다운로드 링크를 적어 주세요.');
     if (file && file.buffer.length > this.config.upload.resourceMaxBytes) {
       throw new UserError(`파일이 너무 커요. 최대 ${Math.round(this.config.upload.resourceMaxBytes / 1024 / 1024)}MB 까지 올릴 수 있어요. 더 크면 다운로드 링크로 올려 주세요.`, {
         code: 'too_large',

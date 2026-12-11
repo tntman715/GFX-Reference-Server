@@ -62,6 +62,9 @@ async function main() {
     log.warn('디스코드 봇 없이 실행 중입니다. 업로드는 할 수 없고, 원본은 로컬 폴더(data/originals)에서 제공합니다.');
   }
 
+  // PSD 보관소(텔레그램) 연결 — 사이트는 먼저 띄우고 뒤에서 연결
+  ctx.psd.start().catch((err) => log.error('PSD 공유 시작 실패', err));
+
   // 자동 연동한 쇼케이스 재생목록에 새 영상이 있는지 10분마다 봄 (유튜브 API 키가 있을 때만)
   ctx.showcase.startSync();
 
@@ -73,6 +76,7 @@ async function main() {
     server.close();
     await bot?.stop().catch(() => undefined);
     ctx.showcase.stopSync();
+    await ctx.psd.stop().catch(() => undefined);
     await ctx.siteStats.stop().catch(() => undefined);
     await ctx.db.close().catch(() => undefined);
     process.exit(0);

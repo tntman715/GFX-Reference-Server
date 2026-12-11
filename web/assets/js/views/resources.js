@@ -3,6 +3,7 @@ import { emptyState, handleApiError, onPasteImages, openOverlay, requireLogin, R
 import { avatarSrc, clear, debounce, fmtBytes, fmtDate, h, spinner, toast } from '../dom.js';
 import { getLang, t } from '../i18n.js';
 import { store } from '../store.js';
+import { isPsdFile, psdAccessFields, psdBox, psdFileProblem, psdInfo, psdProgress, uploadPsd } from './psd.js';
 import { openReportForm } from './reports.js';
 
 /** 에셋 · 플러그인 · 텍스쳐팩 탭 (종류마다 같은 화면, 태그만 따로) */
@@ -46,7 +47,8 @@ function alphaImg(props) {
 function fileExt(r) {
   const name = r.file?.name ?? '';
   const m = /\.([a-z0-9]{1,6})$/i.exec(name);
-  return m ? m[1].toUpperCase() : r.linkUrl ? 'LINK' : 'FILE';
+  // 파일 · 링크 없이 만든 에셋은 PSD 만 붙은 것
+  return m ? m[1].toUpperCase() : r.linkUrl ? 'LINK' : 'PSD';
 }
 
 /** 목록 카드 */
@@ -253,7 +255,8 @@ export function mountResource(root, _params, { id, navigate }) {
               'button.btn.sm.danger',
               {
                 onclick: async () => {
-                  if (!window.confirm(t('res.deleteConfirm', { title: r.title }))) return;
+                  const ask = t('res.deleteConfirm', { title: r.title }) + (psdEl?.dataset.has ? `\n\n${t('psd.alsoDeleted')}` : '');
+                  if (!window.confirm(ask)) return;
                   try {
                     await api.post(`/api/resources/${r.id}/delete`);
                     toast(t('res.deleted'), 'ok');
@@ -268,6 +271,9 @@ export function mountResource(root, _params, { id, navigate }) {
           : null,
       ),
     );
+
+    // 에셋에는 PSD 원본을 붙일 수 있음 (템플릿 PSD)
+    const psdEl = r.kind === 'asset' ? psdBox('resource', r.id) : null;
 
     const kv = h('dl.kv');
     const row = (k, v) => kv.append(h('dt', k), h('dd', v));
@@ -300,7 +306,7 @@ export function mountResource(root, _params, { id, navigate }) {
                 ),
               )
             : null,
-          actions,
+          ...[psdEl, actions].filter(Boolean),
         ),
       ),
     );
@@ -318,20 +324,30 @@ export function openResourceUpload(kind, { navigate } = {}) {
   const mb = Math.round(maxBytes / 1024 / 1024);
   const tags = new Set();
   let stopPaste = null;
+  // 에셋: PSD (그리고 디스코드에 못 올리는 큰 압축 파일) 는 PSD 보관소에 따로 보관
+  const psdOk = kind === 'asset' && !!psdInfo()?.enabled;
+  const psdJob = {};
 
   openOverlay(
     (close) => {
       let file = null;
+      let psdFile = null;
       let images = [];
       const fileInput = h('input', { type: 'file', hidden: true });
       const imgInput = h('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true });
       const fileLabel = h('div.drop-inner');
       const imgList = h('div.res-upload-images');
+      const psdAccess = psdOk ? psdAccessFields() : null;
+      const psdProg = psdProgress();
+      const psdField = psdOk ? h('div', psdAccess.el, h('span.hint', t('psd.assetHint'))) : null;
+      if (psdField) psdField.hidden = true;
       const renderFile = () => {
+        const f = psdFile ?? file;
         clear(fileLabel).append(
-          file ? h('b', `${file.name} · ${fmtBytes(file.size)}`) : h('b', t('res.pickFile')),
-          h('span.hint', file ? t('upload.change') : t('res.fileHint', { mb })),
+          f ? h('b', `${f.name} · ${fmtBytes(f.size)}`) : h('b', t('res.pickFile')),
+          h('span.hint', psdFile ? t('psd.assetRouted') : f ? t('upload.change') : psdOk ? t('psd.assetFileHint', { mb }) : t('res.fileHint', { mb })),
         );
+        if (psdField) psdField.hidden = !psdFile;
       };
       const renderImages = () => {
         clear(imgList);
@@ -360,8 +376,17 @@ export function openResourceUpload(kind, { navigate } = {}) {
       const drop = h('button.drop-zone', { type: 'button', onclick: () => fileInput.click() }, fileLabel);
       const setFile = (f) => {
         if (!f) return;
-        if (f.size > maxBytes) return toast(t('res.tooBig', { mb }), 'error');
-        file = f;
+        // PSD · PSB 는 언제나, 큰 압축 파일은 디스코드 한도를 넘을 때 PSD 보관소로
+        if (psdOk && (isPsdFile(f) || (f.size > maxBytes && !psdFileProblem(f)))) {
+          const problem = psdFileProblem(f);
+          if (problem) return toast(problem, 'error');
+          psdFile = f;
+          file = null;
+        } else {
+          if (f.size > maxBytes) return toast(t('res.tooBig', { mb }), 'error');
+          file = f;
+          psdFile = null;
+        }
         if (!title.value) title.value = f.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
         renderFile();
       };
@@ -426,7 +451,9 @@ export function openResourceUpload(kind, { navigate } = {}) {
         {
           onsubmit: async (e) => {
             e.preventDefault();
-            if (!file && !link.value.trim()) return toast(t('res.needFile'), 'error');
+            if (!file && !psdFile && !link.value.trim()) return toast(t('res.needFile'), 'error');
+            const psdProblem = psdFile ? psdAccess.check() : null;
+            if (psdProblem) return toast(psdProblem, 'error');
             const form = new FormData();
             form.append('kind', kind);
             if (file) form.append('file', file, file.name);
@@ -437,11 +464,21 @@ export function openResourceUpload(kind, { navigate } = {}) {
             form.append('tags', [...tags].join(','));
             form.append('youtube', youtube.value);
             form.append('linkUrl', link.value);
+            if (psdFile) form.append('withPsd', '1');
             submit.disabled = true;
             submit.textContent = t('upload.sending');
             try {
               const { item } = await api.upload('/api/resources', form);
               toast(t('res.done', { id: item.id }), 'ok');
+              if (psdFile) {
+                // 에셋은 만들어졌으니, PSD 가 실패해도 에셋 화면에서 다시 붙일 수 있음
+                try {
+                  await uploadPsd({ resourceId: item.id }, psdFile, psdAccess.value(), { progress: psdProg, job: psdJob });
+                  toast(t('psd.doneWith'), 'ok');
+                } catch (err) {
+                  if (err?.message !== 'cancelled') toast(t('psd.failedWith', { error: err.message }), 'error');
+                }
+              }
               close();
               navigate?.(`#/res/${item.id}`);
             } catch (err) {
@@ -458,6 +495,7 @@ export function openResourceUpload(kind, { navigate } = {}) {
         fileInput,
         imgInput,
         drop,
+        psdField,
         field('Title', title),
         field('Images', imgList, t('res.imagesHint')),
         field('YouTube', youtube, t('res.youtubeHint')),
@@ -465,10 +503,17 @@ export function openResourceUpload(kind, { navigate } = {}) {
         field('Creators', creators),
         field('Tags', tagRow),
         field('Link', link, t('res.linkHint', { mb })),
+        psdProg.el,
         h('div.row.form-actions', h('button.btn', { type: 'button', onclick: close }, t('edit.cancel')), submit),
       );
     },
-    { className: 'panel', onClose: () => stopPaste?.() },
+    {
+      className: 'panel',
+      onClose: () => {
+        stopPaste?.();
+        psdJob.cancelled = true;
+      },
+    },
   );
 }
 

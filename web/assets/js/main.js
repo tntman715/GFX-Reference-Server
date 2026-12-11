@@ -17,6 +17,7 @@ import { mountPrivacy } from './views/privacy.js';
 import { mountProfile } from './views/profile.js';
 import { mountReports } from './views/reports.js';
 import { mountResource, mountResources } from './views/resources.js';
+import { mountPsd, mountPsdList } from './views/psd.js';
 import { mountShowcase, mountShowcaseItem } from './views/showcase.js';
 import { mountTags } from './views/tags.js';
 import { openUploadForm } from './views/upload.js';
@@ -62,6 +63,8 @@ function matchView(path) {
   if (path === '/plugins') return { key: 'plugins', mount: mountResources, extra: { kind: 'plugin' } };
   if (path === '/texturepacks') return { key: 'texturepacks', mount: mountResources, extra: { kind: 'texturepack' } };
   if (path === '/showcase') return { key: 'showcase', mount: mountShowcase };
+  if (path === '/psd') return { key: 'psd', mount: mountPsdList };
+  if ((m = /^\/psd\/(\d+)$/.exec(path))) return { key: `psd:${m[1]}`, nav: 'psd', mount: mountPsd, extra: { id: m[1] } };
   if ((m = /^\/showcase\/(\d+)$/.exec(path))) return { key: `showcase:${m[1]}`, nav: 'showcase', mount: mountShowcaseItem, extra: { id: m[1] } };
   if ((m = /^\/res\/(\d+)$/.exec(path))) return { key: `res:${m[1]}`, nav: 'res', mount: mountResource, extra: { id: m[1] } };
   if ((m = /^\/board\/(\d+)$/.exec(path))) return { key: `board:${m[1]}`, nav: 'boards', mount: mountBoard, extra: { id: m[1] } };
@@ -83,6 +86,7 @@ const STAT_PAGE = {
   plugins: 'plugins',
   texturepacks: 'texturepacks',
   showcase: 'showcase',
+  psd: 'psd',
   res: 'resource',
   user: 'profile',
   board: 'boards',

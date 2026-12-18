@@ -6182,3 +6182,21 @@ img.has-alpha {
     width: 64px;
   }
 }
+
+/* 태그 찾기 (올리기 · 수정 창) */
+.tag-search-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.tag-search-wrap[hidden],
+.tag-search-none[hidden],
+.tag-list .chip[hidden] {
+  display: none;
+}
+
+.tag-search {
+  max-width: 360px;
+}

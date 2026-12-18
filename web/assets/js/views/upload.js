@@ -1,5 +1,5 @@
 import { api, ApiError } from '../api.js';
-import { handleApiError, onPasteImages, openOverlay, requireLogin } from '../components.js';
+import { handleApiError, onPasteImages, openOverlay, requireLogin, tagSearch } from '../components.js';
 import { clear, fmtBytes, h, toast } from '../dom.js';
 import { categoryLabel, t } from '../i18n.js';
 import { store } from '../store.js';
@@ -232,7 +232,7 @@ export function openUploadForm({ navigate } = {}) {
         mapField,
         field('Creators', creators, t('edit.creatorsHint')),
         field('Title', title),
-        field('Tags', tagRow),
+        field('Tags', h('div', tagSearch(tagRow), tagRow)),
         psdField,
         dupBox,
         h('div.row.form-actions', h('button.btn', { type: 'button', onclick: close }, t('edit.cancel')), submit),

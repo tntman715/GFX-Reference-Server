@@ -1,5 +1,5 @@
 import { api, ApiError } from '../api.js';
-import { emptyState, handleApiError, onPasteImages, openOverlay, requireLogin, ResultsGrid } from '../components.js';
+import { emptyState, handleApiError, onPasteImages, openOverlay, requireLogin, ResultsGrid, tagSearch } from '../components.js';
 import { avatarSrc, clear, debounce, fmtBytes, fmtDate, h, spinner, toast } from '../dom.js';
 import { getLang, t } from '../i18n.js';
 import { store } from '../store.js';
@@ -495,7 +495,7 @@ export function openResourceUpload(kind, { navigate } = {}) {
         field('YouTube', youtube, t('res.youtubeHint')),
         field('Description', description),
         field('Creators', creators),
-        field('Tags', tagRow),
+        field('Tags', h('div', tagSearch(tagRow), tagRow)),
         field('Link', link, t('res.linkHint', { mb })),
         h('div.row.form-actions', h('button.btn', { type: 'button', onclick: close }, t('edit.cancel')), submit),
       );

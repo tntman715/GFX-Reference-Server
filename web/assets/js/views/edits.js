@@ -1,5 +1,5 @@
 import { api } from '../api.js';
-import { emptyState, handleApiError, openOverlay, requireLogin } from '../components.js';
+import { emptyState, handleApiError, openOverlay, requireLogin, tagSearch } from '../components.js';
 import { avatarSrc, clear, fmtRelative, h, spinner, toast } from '../dom.js';
 import { categoryLabel, t } from '../i18n.js';
 import { store } from '../store.js';
@@ -131,7 +131,7 @@ export function openEditForm(ref, { onDone } = {}) {
         field('Category', catRow),
         mapField,
         field('Creators', creators, t('edit.creatorsHint')),
-        field('Tags', tagRow),
+        field('Tags', h('div', tagSearch(tagRow), tagRow)),
         note ? field('Note', note) : null,
         h('div.row.form-actions', h('button.btn', { type: 'button', onclick: close }, t('edit.cancel')), submit),
       );

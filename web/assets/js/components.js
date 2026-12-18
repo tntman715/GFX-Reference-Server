@@ -505,3 +505,50 @@ export function boardCover(board, size = '') {
     covers.slice(0, 4).map((c) => h('img', { src: c.url, alt: '', loading: 'lazy', style: { background: c.color ?? '#111' } })),
   );
 }
+
+// ── 태그 찾기 ─────────────────────────────────────────
+
+/**
+ * 태그 칩 목록(row) 위에 붙이는 검색칸. 태그 이름과 설명(예: "빛 번짐")으로 걸러서 보여 줌.
+ * Enter 는 맨 위 결과를 고르고 칸을 비움 (폼이 제출되지 않게). 이미 고른 태그는 늘 보임.
+ * 칩이 다시 그려지면(분류를 바꿨을 때 등) 저절로 다시 거름. 태그가 적으면 칸을 숨김.
+ */
+export function tagSearch(row) {
+  const input = h('input.form-input.tag-search', { type: 'search', placeholder: t('tagSearch.placeholder'), 'aria-label': t('tagSearch.placeholder'), autocomplete: 'off' });
+  const none = h('span.hint.tag-search-none', { hidden: true }, t('tagSearch.none'));
+  const wrap = h('div.tag-search-wrap', input, none);
+  const norm = (s) => (s ?? '').toLowerCase().replace(/[\s#_\-/]+/g, '');
+  const matches = (chip, q) => norm(chip.textContent).includes(q) || norm(chip.title).includes(q);
+  const apply = () => {
+    const chips = [...row.querySelectorAll('.chip')];
+    wrap.hidden = chips.length < 8;
+    const q = norm(input.value);
+    let shown = 0;
+    for (const chip of chips) {
+      const hit = !q || matches(chip, q);
+      chip.hidden = !hit && !chip.classList.contains('on');
+      if (hit) shown++;
+    }
+    none.hidden = !q || shown > 0;
+  };
+  input.addEventListener('input', apply);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const q = norm(input.value);
+      if (!q) return;
+      const first = [...row.querySelectorAll('.chip')].find((c) => !c.classList.contains('on') && matches(c, q));
+      first?.click();
+      input.value = '';
+      apply();
+    } else if (e.key === 'Escape' && input.value) {
+      // 창이 닫히지 않게: 먼저 검색어만 지움
+      e.stopPropagation();
+      input.value = '';
+      apply();
+    }
+  });
+  new MutationObserver(apply).observe(row, { childList: true });
+  apply();
+  return wrap;
+}
